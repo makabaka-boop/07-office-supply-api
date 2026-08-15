@@ -19,6 +19,11 @@ docker run --rm -p 8112:8112 -v supply-data:/data supply-api:local
 curl http://localhost:8112/health
 curl -X POST http://localhost:8112/api/items -H 'Content-Type: application/json' -d '{"name":"A4打印纸","actor":"admin","payload":{"stock":30,"category":"办公文具"}}'
 curl 'http://localhost:8112/api/items?page=1&size=10&q=A4&sort=name'
-curl -X POST http://localhost:8112/api/actions/request_item -H 'Content-Type: application/json' -d '{"actor":"u1001","target_id":1,"note":"领用 2 包"}'
+curl -X POST http://localhost:8112/api/count_batches -H 'Content-Type: application/json' -d '{"role":"warehouse_manager","actor":"keeper","owner":"keeper","count_date":"2026-08-15","remark":"月度盘点"}'
+curl -X POST http://localhost:8112/api/count_batches/1/details -H 'Content-Type: application/json' -d '{"role":"warehouse_manager","actor":"keeper","item_id":1,"actual_stock":28,"handling_note":"少 2"}'
+curl -X POST http://localhost:8112/api/count_batches/1/confirm -H 'Content-Type: application/json' -d '{"role":"warehouse_manager","actor":"keeper"}'
+curl -X POST http://localhost:8112/api/count_batches/2/void -H 'Content-Type: application/json' -d '{"role":"warehouse_manager","actor":"keeper","reason":"重复批次"}'
+curl 'http://localhost:8112/api/count_batches?owner=keeper&count_date=2026-08-15&status=draft&page=1&size=10'
+curl http://localhost:8112/api/count_batches/1
 curl http://localhost:8112/api/stats
 ```

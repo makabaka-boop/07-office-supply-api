@@ -83,6 +83,8 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.stats(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/actions/"):
 		a.doAction(w, r)
+	case strings.HasPrefix(r.URL.Path, "/api/count_batches"):
+		a.countBatches(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/"):
 		a.records(w, r)
 	default:
@@ -255,6 +257,338 @@ func (a *app) doAction(w http.ResponseWriter, r *http.Request) {
 	write(w, 200, resp{Code: 0, Message: "done"})
 }
 
+func (a *app) countBatches(w http.ResponseWriter, r *http.Request) {
+	parts := split(r.URL.Path)
+	if len(parts) == 2 {
+		switch r.Method {
+		case http.MethodGet:
+			a.listCountBatches(w, r)
+		case http.MethodPost:
+			a.createCountBatch(w, r)
+		default:
+			write(w, 405, resp{Code: 405, Message: "method_not_allowed"})
+		}
+		return
+	}
+	id, err := strconv.Atoi(parts[2])
+	if len(parts) >= 3 && err != nil {
+		bad(w, "id must be number")
+		return
+	}
+	if len(parts) == 3 {
+		switch r.Method {
+		case http.MethodGet:
+			a.countBatchDetail(w, id)
+		case http.MethodPatch:
+			a.updateCountBatch(w, r, id)
+		default:
+			write(w, 405, resp{Code: 405, Message: "method_not_allowed"})
+		}
+		return
+	}
+	if len(parts) == 4 && r.Method == http.MethodPost {
+		switch parts[3] {
+		case "details":
+			a.addCountDetail(w, r, id)
+		case "confirm":
+			a.confirmCountBatch(w, r, id)
+		case "void":
+			a.voidCountBatch(w, r, id)
+		default:
+			write(w, 404, resp{Code: 404, Message: "not_found"})
+		}
+		return
+	}
+	write(w, 404, resp{Code: 404, Message: "not_found"})
+}
+
+func (a *app) createCountBatch(w http.ResponseWriter, r *http.Request) {
+	in, errs := readJSON(r)
+	if len(errs) > 0 {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: errs})
+		return
+	}
+	if !canManageCounts(r, in) {
+		write(w, 403, resp{Code: 403, Message: "forbidden", Errors: []string{"warehouse manager role required"}})
+		return
+	}
+	countDate, owner := firstNonEmpty(value(in["count_date"], ""), value(in["counting_date"], "")), value(in["owner"], "")
+	errs = []string{}
+	if countDate == "" {
+		errs = append(errs, "count_date is required")
+	}
+	if owner == "" {
+		errs = append(errs, "owner is required")
+	}
+	if len(errs) > 0 {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: errs})
+		return
+	}
+	payload := map[string]any{"count_date": countDate, "owner": owner, "remark": value(in["remark"], ""), "details": []map[string]any{}}
+	res, err := a.db.Exec(`INSERT INTO records(kind,name,status,payload) VALUES('count_batches',?,'draft',?)`, fmt.Sprintf("count-%s-%s", countDate, owner), encode(payload))
+	if err != nil {
+		write(w, 500, resp{Code: 500, Message: "db_error"})
+		return
+	}
+	id, _ := res.LastInsertId()
+	a.audit(value(in["actor"], owner), "create_count_batch", "count_batches", id, "")
+	write(w, 201, resp{Code: 0, Message: "created", Data: map[string]any{"id": id}})
+}
+
+func (a *app) listCountBatches(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	page, size := clamp(q.Get("page"), 1, 100), clamp(q.Get("size"), 10, 100)
+	rows, err := a.db.Query(`SELECT id,kind,name,status,payload,created_at,updated_at FROM records WHERE kind='count_batches' AND deleted_at IS NULL ORDER BY id DESC`)
+	if err != nil {
+		write(w, 500, resp{Code: 500, Message: "db_error"})
+		return
+	}
+	defer rows.Close()
+	out := []map[string]any{}
+	for rows.Next() {
+		var id int
+		var k, n, s, p, c, u string
+		_ = rows.Scan(&id, &k, &n, &s, &p, &c, &u)
+		payload := rawMap(p)
+		if q.Get("status") != "" && q.Get("status") != s {
+			continue
+		}
+		if q.Get("owner") != "" && q.Get("owner") != value(payload["owner"], "") {
+			continue
+		}
+		if firstNonEmpty(q.Get("count_date"), q.Get("counting_date")) != "" && firstNonEmpty(q.Get("count_date"), q.Get("counting_date")) != value(payload["count_date"], "") {
+			continue
+		}
+		out = append(out, map[string]any{"id": id, "kind": k, "name": n, "status": s, "payload": payload, "created_at": c, "updated_at": u})
+	}
+	total := len(out)
+	start, end := (page-1)*size, page*size
+	if start > total {
+		start = total
+	}
+	if end > total {
+		end = total
+	}
+	write(w, 200, resp{Code: 0, Message: "ok", Data: map[string]any{"items": out[start:end], "page": page, "size": size, "total": total}})
+}
+
+func (a *app) countBatchDetail(w http.ResponseWriter, id int) {
+	b, ok := a.countBatch(id)
+	if !ok {
+		write(w, 404, resp{Code: 404, Message: "not_found"})
+		return
+	}
+	write(w, 200, resp{Code: 0, Message: "ok", Data: map[string]any{
+		"id": id, "kind": "count_batches", "name": b.name, "status": b.status,
+		"count_date": value(b.payload["count_date"], ""), "owner": value(b.payload["owner"], ""), "remark": value(b.payload["remark"], ""),
+		"details": countDetails(b.payload), "payload": b.payload,
+	}})
+}
+
+func (a *app) updateCountBatch(w http.ResponseWriter, r *http.Request, id int) {
+	in, errs := readJSON(r)
+	if len(errs) > 0 {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: errs})
+		return
+	}
+	if !canManageCounts(r, in) {
+		write(w, 403, resp{Code: 403, Message: "forbidden", Errors: []string{"warehouse manager role required"}})
+		return
+	}
+	b, ok := a.countBatch(id)
+	if !ok {
+		write(w, 404, resp{Code: 404, Message: "not_found"})
+		return
+	}
+	if b.status == "confirmed" {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"confirmed batch cannot be edited"}})
+		return
+	}
+	if b.status != "draft" {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"batch must be draft"}})
+		return
+	}
+	if v := firstNonEmpty(value(in["count_date"], ""), value(in["counting_date"], "")); v != "" {
+		b.payload["count_date"] = v
+	}
+	if v := value(in["owner"], ""); v != "" {
+		b.payload["owner"] = v
+	}
+	if _, ok := in["remark"]; ok {
+		b.payload["remark"] = value(in["remark"], "")
+	}
+	_, err := a.db.Exec(`UPDATE records SET payload=?,updated_at=CURRENT_TIMESTAMP WHERE kind='count_batches' AND id=?`, encode(b.payload), id)
+	if err != nil {
+		write(w, 500, resp{Code: 500, Message: "db_error"})
+		return
+	}
+	a.audit(value(in["actor"], "system"), "update_count_batch", "count_batches", int64(id), "")
+	write(w, 200, resp{Code: 0, Message: "updated"})
+}
+
+func (a *app) addCountDetail(w http.ResponseWriter, r *http.Request, id int) {
+	in, errs := readJSON(r)
+	if len(errs) > 0 {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: errs})
+		return
+	}
+	if !canManageCounts(r, in) {
+		write(w, 403, resp{Code: 403, Message: "forbidden", Errors: []string{"warehouse manager role required"}})
+		return
+	}
+	b, ok := a.countBatch(id)
+	if !ok {
+		write(w, 404, resp{Code: 404, Message: "not_found"})
+		return
+	}
+	if b.status == "confirmed" {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"confirmed batch cannot be edited"}})
+		return
+	}
+	if b.status != "draft" {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"batch must be draft"}})
+		return
+	}
+	itemID, actual := num(in["item_id"]), num(in["actual_stock"])
+	errs = []string{}
+	if itemID <= 0 {
+		errs = append(errs, "item_id is required")
+	}
+	if in["actual_stock"] == nil || actual < 0 {
+		errs = append(errs, "actual_stock must be >= 0")
+	}
+	itemName, itemPayload, itemOK := a.itemPayload(itemID)
+	if itemID > 0 && !itemOK {
+		errs = append(errs, "item not found")
+	}
+	if len(errs) > 0 {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: errs})
+		return
+	}
+	details := countDetails(b.payload)
+	book := num(itemPayload["stock"])
+	detail := map[string]any{
+		"id": len(details) + 1, "item_id": itemID, "item_name": itemName, "book_stock": book,
+		"actual_stock": actual, "difference": actual - book, "handling_note": value(in["handling_note"], ""),
+	}
+	details = append(details, detail)
+	b.payload["details"] = details
+	_, err := a.db.Exec(`UPDATE records SET payload=?,updated_at=CURRENT_TIMESTAMP WHERE kind='count_batches' AND id=?`, encode(b.payload), id)
+	if err != nil {
+		write(w, 500, resp{Code: 500, Message: "db_error"})
+		return
+	}
+	a.audit(value(in["actor"], "system"), "add_count_detail", "count_batches", int64(id), fmt.Sprintf("item_id=%d", itemID))
+	write(w, 201, resp{Code: 0, Message: "created", Data: detail})
+}
+
+func (a *app) confirmCountBatch(w http.ResponseWriter, r *http.Request, id int) {
+	in, errs := readJSON(r)
+	if len(errs) > 0 {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: errs})
+		return
+	}
+	if !canManageCounts(r, in) {
+		write(w, 403, resp{Code: 403, Message: "forbidden", Errors: []string{"warehouse manager role required"}})
+		return
+	}
+	b, ok := a.countBatch(id)
+	if !ok {
+		write(w, 404, resp{Code: 404, Message: "not_found"})
+		return
+	}
+	if b.status != "draft" {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"batch must be draft"}})
+		return
+	}
+	actor := value(in["actor"], "system")
+	tx, err := a.db.Begin()
+	if err != nil {
+		write(w, 500, resp{Code: 500, Message: "tx_error"})
+		return
+	}
+	defer tx.Rollback()
+	for _, d := range countDetails(b.payload) {
+		diff := num(d["difference"])
+		if diff == 0 {
+			continue
+		}
+		itemID, actual := num(d["item_id"]), num(d["actual_stock"])
+		var itemName, itemPayloadText string
+		if err = tx.QueryRow(`SELECT name,payload FROM records WHERE kind='items' AND id=? AND deleted_at IS NULL`, itemID).Scan(&itemName, &itemPayloadText); err != nil {
+			write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"item not found"}})
+			return
+		}
+		itemPayload := rawMap(itemPayloadText)
+		itemPayload["stock"] = actual
+		if _, err = tx.Exec(`UPDATE records SET payload=?,updated_at=CURRENT_TIMESTAMP WHERE kind='items' AND id=? AND deleted_at IS NULL`, encode(itemPayload), itemID); err != nil {
+			write(w, 500, resp{Code: 500, Message: "db_error"})
+			return
+		}
+		logPayload := map[string]any{"batch_id": id, "item_id": itemID, "item_name": itemName, "book_stock": num(d["book_stock"]), "actual_stock": actual, "difference": diff, "handling_note": value(d["handling_note"], ""), "actor": actor, "type": "count_confirmed"}
+		if _, err = tx.Exec(`INSERT INTO records(kind,name,status,payload) VALUES('stock_logs',?,'done',?)`, fmt.Sprintf("count-%d-item-%d", id, itemID), encode(logPayload)); err != nil {
+			write(w, 500, resp{Code: 500, Message: "db_error"})
+			return
+		}
+	}
+	b.payload["confirm_time"] = time.Now().Format(time.RFC3339)
+	b.payload["confirm_actor"] = actor
+	if _, err = tx.Exec(`UPDATE records SET status='confirmed',payload=?,updated_at=CURRENT_TIMESTAMP WHERE kind='count_batches' AND id=? AND status='draft' AND deleted_at IS NULL`, encode(b.payload), id); err != nil {
+		write(w, 500, resp{Code: 500, Message: "db_error"})
+		return
+	}
+	if _, err = tx.Exec(`INSERT INTO audit_logs(actor,action,kind,target_id,note) VALUES(?,?,?,?,?)`, actor, "confirm_count_batch", "count_batches", id, value(in["remark"], "")); err != nil {
+		write(w, 500, resp{Code: 500, Message: "db_error"})
+		return
+	}
+	if err = tx.Commit(); err != nil {
+		write(w, 500, resp{Code: 500, Message: "tx_commit_failed"})
+		return
+	}
+	write(w, 200, resp{Code: 0, Message: "confirmed"})
+}
+
+func (a *app) voidCountBatch(w http.ResponseWriter, r *http.Request, id int) {
+	in, errs := readJSON(r)
+	if len(errs) > 0 {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: errs})
+		return
+	}
+	if !canManageCounts(r, in) {
+		write(w, 403, resp{Code: 403, Message: "forbidden", Errors: []string{"warehouse manager role required"}})
+		return
+	}
+	reason := value(in["reason"], "")
+	if reason == "" {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"reason is required"}})
+		return
+	}
+	b, ok := a.countBatch(id)
+	if !ok {
+		write(w, 404, resp{Code: 404, Message: "not_found"})
+		return
+	}
+	if b.status == "confirmed" {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"confirmed batch cannot be edited"}})
+		return
+	}
+	if b.status != "draft" {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"batch must be draft"}})
+		return
+	}
+	actor := value(in["actor"], "system")
+	b.payload["void_reason"] = reason
+	b.payload["void_time"] = time.Now().Format(time.RFC3339)
+	b.payload["void_actor"] = actor
+	_, err := a.db.Exec(`UPDATE records SET status='voided',payload=?,updated_at=CURRENT_TIMESTAMP WHERE kind='count_batches' AND id=? AND status='draft' AND deleted_at IS NULL`, encode(b.payload), id)
+	if err != nil {
+		write(w, 500, resp{Code: 500, Message: "db_error"})
+		return
+	}
+	a.audit(actor, "void_count_batch", "count_batches", int64(id), reason)
+	write(w, 200, resp{Code: 0, Message: "voided"})
+}
+
 func (a *app) stats(w http.ResponseWriter, r *http.Request) {
 	rows, _ := a.db.Query(`SELECT kind,status,COUNT(*) FROM records WHERE deleted_at IS NULL GROUP BY kind,status ORDER BY kind`)
 	defer rows.Close()
@@ -265,11 +599,82 @@ func (a *app) stats(w http.ResponseWriter, r *http.Request) {
 		_ = rows.Scan(&k, &s, &c)
 		out = append(out, map[string]any{"kind": k, "status": s, "count": c})
 	}
-	write(w, 200, resp{Code: 0, Message: "ok", Data: out})
+	diffQty, diffItems := a.latestCountStats()
+	write(w, 200, resp{Code: 0, Message: "ok", Data: map[string]any{"by_kind_status": out, "latest_count_difference_qty": diffQty, "latest_count_difference_item_count": diffItems}})
 }
 
 func (a *app) audit(actor, action, kind string, id int64, note string) {
 	_, _ = a.db.Exec(`INSERT INTO audit_logs(actor,action,kind,target_id,note) VALUES(?,?,?,?,?)`, actor, action, kind, id, note)
+}
+
+type countBatchState struct {
+	id      int
+	name    string
+	status  string
+	payload map[string]any
+}
+
+func (a *app) countBatch(id int) (countBatchState, bool) {
+	var name, status, payload string
+	err := a.db.QueryRow(`SELECT name,status,payload FROM records WHERE kind='count_batches' AND id=? AND deleted_at IS NULL`, id).Scan(&name, &status, &payload)
+	if err != nil {
+		return countBatchState{}, false
+	}
+	return countBatchState{id: id, name: name, status: status, payload: rawMap(payload)}, true
+}
+
+func (a *app) itemPayload(id int) (string, map[string]any, bool) {
+	var name, payload string
+	err := a.db.QueryRow(`SELECT name,payload FROM records WHERE kind='items' AND id=? AND deleted_at IS NULL`, id).Scan(&name, &payload)
+	if err != nil {
+		return "", nil, false
+	}
+	return name, rawMap(payload), true
+}
+
+func (a *app) latestCountStats() (int, int) {
+	var payload string
+	err := a.db.QueryRow(`SELECT payload FROM records WHERE kind='count_batches' AND status='confirmed' AND deleted_at IS NULL ORDER BY updated_at DESC,id DESC LIMIT 1`).Scan(&payload)
+	if err != nil {
+		return 0, 0
+	}
+	total, items := 0, 0
+	for _, d := range countDetails(rawMap(payload)) {
+		diff := num(d["difference"])
+		if diff == 0 {
+			continue
+		}
+		total += abs(diff)
+		items++
+	}
+	return total, items
+}
+
+func countDetails(payload map[string]any) []map[string]any {
+	rawDetails, ok := payload["details"].([]any)
+	if !ok {
+		return []map[string]any{}
+	}
+	out := []map[string]any{}
+	for _, v := range rawDetails {
+		if m, ok := v.(map[string]any); ok {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func canManageCounts(r *http.Request, in map[string]any) bool {
+	role := value(in["role"], r.URL.Query().Get("role"))
+	return role == "admin" || role == "manager" || role == "warehouse_manager"
+}
+
+func readJSON(r *http.Request) (map[string]any, []string) {
+	var in map[string]any
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		return nil, []string{"invalid json"}
+	}
+	return in, nil
 }
 
 func readBody(r *http.Request) (map[string]any, []string) {
@@ -326,6 +731,13 @@ func raw(s string) any {
 	}
 	return v
 }
+func rawMap(s string) map[string]any {
+	var v map[string]any
+	if json.Unmarshal([]byte(s), &v) != nil || v == nil {
+		return map[string]any{}
+	}
+	return v
+}
 func encode(v any) string {
 	if v == nil {
 		return "{}"
@@ -335,4 +747,18 @@ func encode(v any) string {
 		return string(b)
 	}
 	return "{}"
+}
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+func abs(n int) int {
+	if n < 0 {
+		return -n
+	}
+	return n
 }
