@@ -20,10 +20,14 @@ curl http://localhost:8112/health
 curl -X POST http://localhost:8112/api/items -H 'Content-Type: application/json' -d '{"name":"A4打印纸","actor":"admin","payload":{"stock":30,"category":"办公文具"}}'
 curl 'http://localhost:8112/api/items?page=1&size=10&q=A4&sort=name'
 curl -X POST http://localhost:8112/api/staff -H 'Content-Type: application/json' -d '{"name":"张三","status":"active","actor":"admin"}'
+curl -X POST http://localhost:8112/api/staff -H 'Content-Type: application/json' -d '{"name":"李四","status":"active","actor":"admin"}'
+curl -X POST http://localhost:8112/api/staff -H 'Content-Type: application/json' -d '{"name":"王五","status":"active","actor":"admin"}'
 curl -X POST http://localhost:8112/api/requests -H 'Content-Type: application/json' -d '{"actor":"u1001","staff_id":1,"applicant":"u1001","item_id":1,"quantity":2}'
+curl -X POST http://localhost:8112/api/requests -H 'Content-Type: application/json' -d '{"actor":"u1002","staff_id":2,"applicant":"u1002","item_id":1,"quantity":1}'
+curl -X POST http://localhost:8112/api/requests -H 'Content-Type: application/json' -d '{"actor":"u1003","staff_id":3,"applicant":"u1003","item_id":1,"quantity":1}'
 curl -X POST http://localhost:8112/api/requests/1/approve -H 'Content-Type: application/json' -d '{"role":"warehouse_manager","actor":"keeper","approval_remark":"同意领用"}'
-curl -X POST http://localhost:8112/api/requests/1/reject -H 'Content-Type: application/json' -d '{"role":"admin","actor":"admin","reject_reason":"库存保留给会议"}'
-curl -X POST http://localhost:8112/api/requests/1/cancel -H 'Content-Type: application/json' -d '{"actor":"u1001","cancel_note":"重复提交"}'
+curl -X POST http://localhost:8112/api/requests/2/reject -H 'Content-Type: application/json' -d '{"role":"admin","actor":"admin","reject_reason":"库存保留给会议"}'
+curl -X POST http://localhost:8112/api/requests/3/cancel -H 'Content-Type: application/json' -d '{"actor":"u1003","cancel_note":"重复提交"}'
 curl 'http://localhost:8112/api/requests?applicant=u1001&status=pending&application_date=2026-08-15'
 curl http://localhost:8112/api/stats
 ```

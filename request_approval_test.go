@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"testing"
 	"time"
@@ -154,6 +155,14 @@ func TestCancelOnlyApplicantPendingRequest(t *testing.T) {
 	if rr.Code != 403 {
 		t.Fatalf("other cancel should be forbidden: %d %s", rr.Code, rr.Body.String())
 	}
+	rr = reqSend(a, http.MethodPost, fmt.Sprintf("/api/requests/%d/cancel", requestID), fmt.Sprintf(`{"actor":"%d","cancel_note":"用员工ID冒充"}`, staff))
+	if rr.Code != 403 {
+		t.Fatalf("staff id actor cancel should be forbidden: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = reqSend(a, http.MethodPost, fmt.Sprintf("/api/requests/%d/cancel", requestID), `{"actor":"u3001"}`)
+	if rr.Code != 400 || !bytes.Contains(rr.Body.Bytes(), []byte("cancel_note is required")) {
+		t.Fatalf("cancel without note should fail: %d %s", rr.Code, rr.Body.String())
+	}
 	rr = reqSend(a, http.MethodPost, fmt.Sprintf("/api/requests/%d/cancel", requestID), `{"actor":"u3001","cancel_note":"重复提交"}`)
 	if rr.Code != 200 {
 		t.Fatalf("cancel: %d %s", rr.Code, rr.Body.String())
@@ -180,7 +189,10 @@ func TestRequestListFilters(t *testing.T) {
 	today := time.Now().Format("2006-01-02")
 	cases := []string{
 		"/api/requests?applicant=u4001",
+		"/api/requests?applicant=" + url.QueryEscape("赵六"),
 		fmt.Sprintf("/api/requests?item_id=%d", item2),
+		"/api/requests?item_name=" + url.QueryEscape("文件夹"),
+		"/api/requests?item=" + url.QueryEscape("文件夹"),
 		"/api/requests?status=pending",
 		"/api/requests?application_date=" + today,
 	}
