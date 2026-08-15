@@ -304,11 +304,10 @@ func (a *app) stats(w http.ResponseWriter, r *http.Request) {
 		catWarning = append(catWarning, map[string]any{"category": k, "count": catDist[k]})
 	}
 	write(w, 200, resp{Code: 0, Message: "ok", Data: map[string]any{
-		"by_kind_status":                byKindStatus,
-		"low_stock_count":               lowCount,
-		"category_warning":              catWarning,
-		"category_warning_distribution": catWarning,
-		"total_suggested_qty":           totalSuggested,
+		"by_kind_status":      byKindStatus,
+		"low_stock_count":     lowCount,
+		"category_warning":    catWarning,
+		"total_suggested_qty": totalSuggested,
 	}})
 }
 
@@ -345,6 +344,19 @@ func (a *app) warningRules(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	if len(parts) == 4 && parts[3] == "disable" {
+		id, err := strconv.Atoi(parts[2])
+		if err != nil {
+			bad(w, "id must be number")
+			return
+		}
+		if r.Method != http.MethodPost {
+			write(w, 405, resp{Code: 405, Message: "method_not_allowed"})
+			return
+		}
+		a.disableWarningRule(w, r, id)
+		return
+	}
 	write(w, 404, resp{Code: 404, Message: "not_found"})
 }
 
@@ -367,8 +379,12 @@ func (a *app) listWarningRules(w http.ResponseWriter, r *http.Request) {
 	} else if v == "false" {
 		where += " AND wr.enabled=0"
 	}
+	if cat := strings.TrimSpace(q.Get("category")); cat != "" {
+		where += " AND json_extract(r.payload, '$.category')=?"
+		args = append(args, cat)
+	}
 	var total int
-	_ = a.db.QueryRow(fmt.Sprintf(`SELECT COUNT(*) FROM warning_rules wr WHERE %s`, where), args...).Scan(&total)
+	_ = a.db.QueryRow(fmt.Sprintf(`SELECT COUNT(*) FROM warning_rules wr LEFT JOIN records r ON r.id=wr.item_id AND r.kind='items' WHERE %s`, where), args...).Scan(&total)
 	args = append(args, size, (page-1)*size)
 	rows, err := a.db.Query(fmt.Sprintf(`SELECT wr.id,wr.item_id,wr.min_stock,wr.suggested_qty,wr.enabled,r.name,r.deleted_at,wr.created_at,wr.updated_at FROM warning_rules wr LEFT JOIN records r ON r.id=wr.item_id AND r.kind='items' WHERE %s ORDER BY wr.id DESC LIMIT ? OFFSET ?`, where), args...)
 	if err != nil {
@@ -401,24 +417,32 @@ func (a *app) createWarningRule(w http.ResponseWriter, r *http.Request) {
 		write(w, 403, resp{Code: 403, Message: "forbidden", Errors: []string{"admin role required"}})
 		return
 	}
-	itemID := num(in["item_id"])
-	minStock := num(in["min_stock"])
-	suggestedQty := num(in["suggested_qty"])
+	itemID, itemOK := intField(in["item_id"])
+	minStock, minOK := intField(in["min_stock"])
+	suggestedQty, sugOK := intField(in["suggested_qty"])
 	enabled := true
 	if e, ok := in["enabled"].(bool); ok {
 		enabled = e
 	}
 	errs = []string{}
-	if itemID <= 0 {
+	if in["item_id"] == nil {
 		errs = append(errs, "item_id is required")
+	} else if !itemOK {
+		errs = append(errs, "item_id must be an integer")
+	} else if itemID <= 0 {
+		errs = append(errs, "item_id must be > 0")
 	}
 	if in["min_stock"] == nil {
 		errs = append(errs, "min_stock is required")
+	} else if !minOK {
+		errs = append(errs, "min_stock must be an integer")
 	} else if minStock < 0 {
 		errs = append(errs, "min_stock must be >= 0")
 	}
 	if in["suggested_qty"] == nil {
 		errs = append(errs, "suggested_qty is required")
+	} else if !sugOK {
+		errs = append(errs, "suggested_qty must be an integer")
 	} else if suggestedQty <= 0 {
 		errs = append(errs, "suggested_qty must be > 0")
 	}
@@ -489,20 +513,34 @@ func (a *app) updateWarningRule(w http.ResponseWriter, r *http.Request, id int) 
 	enabled := enabledInt == 1
 	errs = []string{}
 	if in["min_stock"] != nil {
-		minStock = num(in["min_stock"])
-		if minStock < 0 {
-			errs = append(errs, "min_stock must be >= 0")
+		if v, ok := intField(in["min_stock"]); ok {
+			minStock = v
+			if minStock < 0 {
+				errs = append(errs, "min_stock must be >= 0")
+			}
+		} else {
+			errs = append(errs, "min_stock must be an integer")
 		}
 	}
 	if in["suggested_qty"] != nil {
-		suggestedQty = num(in["suggested_qty"])
-		if suggestedQty <= 0 {
-			errs = append(errs, "suggested_qty must be > 0")
+		if v, ok := intField(in["suggested_qty"]); ok {
+			suggestedQty = v
+			if suggestedQty <= 0 {
+				errs = append(errs, "suggested_qty must be > 0")
+			}
+		} else {
+			errs = append(errs, "suggested_qty must be an integer")
 		}
 	}
 	disabling := false
+	enabling := false
 	if e, ok := in["enabled"].(bool); ok {
-		disabling = ok && enabled && !e
+		switch {
+		case enabled && !e:
+			disabling = true
+		case !enabled && e:
+			enabling = true
+		}
 		enabled = e
 	}
 	if len(errs) > 0 {
@@ -528,11 +566,46 @@ func (a *app) updateWarningRule(w http.ResponseWriter, r *http.Request, id int) 
 	}
 	actor := value(in["actor"], "system")
 	action := "update"
+	msg := "updated"
 	if disabling {
 		action = "disable"
+		msg = "disabled"
+	} else if enabling {
+		action = "enable"
+		msg = "enabled"
 	}
 	a.audit(actor, action, "warning_rules", int64(id), fmt.Sprintf("min_stock=%d,suggested_qty=%d,enabled=%v", minStock, suggestedQty, enabled))
-	write(w, 200, resp{Code: 0, Message: "updated"})
+	write(w, 200, resp{Code: 0, Message: msg})
+}
+
+func (a *app) disableWarningRule(w http.ResponseWriter, r *http.Request, id int) {
+	in, errs := readWarningBody(r)
+	if len(errs) > 0 {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: errs})
+		return
+	}
+	if roleOf(r, in) != "admin" {
+		write(w, 403, resp{Code: 403, Message: "forbidden", Errors: []string{"admin role required"}})
+		return
+	}
+	res, err := a.db.Exec(`UPDATE warning_rules SET enabled=0,updated_at=CURRENT_TIMESTAMP WHERE id=? AND enabled=1`, id)
+	if err != nil {
+		write(w, 500, resp{Code: 500, Message: "db_error"})
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		var exists int
+		_ = a.db.QueryRow(`SELECT COUNT(*) FROM warning_rules WHERE id=?`, id).Scan(&exists)
+		if exists == 0 {
+			write(w, 404, resp{Code: 404, Message: "not_found"})
+		} else {
+			write(w, 409, resp{Code: 409, Message: "already_disabled"})
+		}
+		return
+	}
+	actor := value(in["actor"], "system")
+	a.audit(actor, "disable", "warning_rules", int64(id), "enabled=false")
+	write(w, 200, resp{Code: 0, Message: "disabled"})
 }
 
 func (a *app) listWarnings(w http.ResponseWriter, r *http.Request) {
@@ -646,12 +719,28 @@ func readWarningBody(r *http.Request) (map[string]any, []string) {
 }
 
 func roleOf(r *http.Request, in map[string]any) string {
+	role := ""
 	if in != nil {
 		if s, ok := in["role"].(string); ok && strings.TrimSpace(s) != "" {
-			return strings.TrimSpace(s)
+			role = strings.TrimSpace(s)
 		}
 	}
-	return strings.TrimSpace(r.URL.Query().Get("role"))
+	if role == "" {
+		role = strings.TrimSpace(r.URL.Query().Get("role"))
+	}
+	return normalizeRole(role)
+}
+
+// normalizeRole aligns business role names with the internal role vocabulary.
+// "仓库管理员" is the warehouse-administrator business role and is treated as
+// the manager role for permission checks, so accounts passing the business
+// role name can view rules and warning lists.
+func normalizeRole(role string) string {
+	switch role {
+	case "warehouse_manager", "仓库管理员":
+		return "manager"
+	}
+	return role
 }
 
 func canView(r *http.Request, in map[string]any) bool {
@@ -751,6 +840,19 @@ func value(v any, d string) string {
 	return d
 }
 func num(v any) int { f, _ := v.(float64); return int(f) }
+
+// intField extracts an integer from a JSON-decoded value. It rejects
+// non-numeric types (strings, bools, ...) and non-integer floats such as
+// 5.7, so malformed input surfaces as an explicit type error instead of being
+// silently coerced to 0. ok is false when the value is missing or has an
+// invalid type/shape; callers distinguish "missing" from "invalid" themselves.
+func intField(v any) (int, bool) {
+	f, ok := v.(float64)
+	if !ok || f != float64(int(f)) {
+		return 0, false
+	}
+	return int(f), true
+}
 func raw(s string) any {
 	var v any
 	if json.Unmarshal([]byte(s), &v) != nil {

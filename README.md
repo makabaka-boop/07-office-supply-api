@@ -20,8 +20,10 @@ curl http://localhost:8112/health
 curl -X POST http://localhost:8112/api/items -H 'Content-Type: application/json' -d '{"name":"A4打印纸","actor":"admin","payload":{"stock":30,"category":"办公文具"}}'
 curl 'http://localhost:8112/api/items?page=1&size=10&q=A4&sort=name'
 curl -X POST http://localhost:8112/api/warning_rules -H 'Content-Type: application/json' -d '{"role":"admin","actor":"admin","item_id":1,"min_stock":5,"suggested_qty":20,"enabled":true}'
-curl 'http://localhost:8112/api/warnings?role=manager&page=1&size=10'
-curl 'http://localhost:8112/api/warnings?role=manager&category=%E5%8A%9E%E5%85%AC%E6%96%87%E5%85%B7'
+curl 'http://localhost:8112/api/warning_rules?role=warehouse_manager&category=%E5%8A%9E%E5%85%AC%E6%96%87%E5%85%B7'
+curl -X POST http://localhost:8112/api/warning_rules/1/disable -H 'Content-Type: application/json' -d '{"role":"admin","actor":"admin"}'
+curl 'http://localhost:8112/api/warnings?role=warehouse_manager&page=1&size=10'
+curl 'http://localhost:8112/api/warnings?role=warehouse_manager&category=%E5%8A%9E%E5%85%AC%E6%96%87%E5%85%B7'
 curl -X POST http://localhost:8112/api/actions/request_item -H 'Content-Type: application/json' -d '{"actor":"u1001","target_id":1,"note":"领用 2 包"}'
 curl http://localhost:8112/api/stats
 ```

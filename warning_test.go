@@ -487,3 +487,292 @@ func hasError(body []byte, want string) bool {
 	}
 	return false
 }
+
+func messageOf(body []byte) string {
+	var res struct {
+		Message string `json:"message"`
+	}
+	json.Unmarshal(body, &res)
+	return res.Message
+}
+
+// TestWarningWarehouseAdminRole verifies the "仓库管理员" business role is
+// recognized as manager for viewing rules and warnings, while still being
+// barred from create/update (admin-only).
+func TestWarningWarehouseAdminRole(t *testing.T) {
+	a := newTestApp(t)
+	item := createItem(t, a, "胶带", 2, "办公文具")
+
+	rr := send(a, http.MethodPost, "/api/warning_rules", mkRule("admin", "admin", item, 5, 10))
+	if rr.Code != 201 {
+		t.Fatalf("admin create: %d %s", rr.Code, rr.Body.String())
+	}
+
+	// 仓库管理员 can list rules, detail a rule, and view warnings via the role param.
+	rr = send(a, http.MethodGet, "/api/warning_rules?role="+urlQuery("仓库管理员"), "")
+	if rr.Code != 200 {
+		t.Fatalf("warehouse admin list rules: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = send(a, http.MethodGet, "/api/warning_rules/1?role="+urlQuery("仓库管理员"), "")
+	if rr.Code != 200 {
+		t.Fatalf("warehouse admin detail rule: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = send(a, http.MethodGet, "/api/warnings?role="+urlQuery("仓库管理员"), "")
+	if rr.Code != 200 {
+		t.Fatalf("warehouse admin list warnings: %d %s", rr.Code, rr.Body.String())
+	}
+	for _, path := range []string{
+		"/api/warning_rules?role=warehouse_manager",
+		"/api/warnings?role=warehouse_manager",
+	} {
+		rr = send(a, http.MethodGet, path, "")
+		if rr.Code != 200 {
+			t.Fatalf("warehouse_manager view %s: %d %s", path, rr.Code, rr.Body.String())
+		}
+	}
+
+	// 仓库管理员 cannot create or update (treated as manager, admin-only ops).
+	createBody := fmt.Sprintf(`{"role":"仓库管理员","actor":"wh","item_id":%d,"min_stock":5,"suggested_qty":10}`, item)
+	rr = send(a, http.MethodPost, "/api/warning_rules", createBody)
+	if rr.Code != 403 {
+		t.Fatalf("warehouse admin create should be 403, got %d", rr.Code)
+	}
+	rr = send(a, http.MethodPatch, "/api/warning_rules/1", `{"role":"仓库管理员","actor":"wh","min_stock":6}`)
+	if rr.Code != 403 {
+		t.Fatalf("warehouse admin update should be 403, got %d", rr.Code)
+	}
+}
+
+// TestWarningStrictNumericTypes ensures strings, bools and non-integer floats
+// for item_id/min_stock/suggested_qty are rejected with a type error rather
+// than silently coerced to 0.
+func TestWarningStrictNumericTypes(t *testing.T) {
+	a := newTestApp(t)
+	item := createItem(t, a, "纸", 30, "办公文具")
+
+	createCases := []struct {
+		name string
+		body string
+		err  string
+	}{
+		{"item_id string", `{"role":"admin","actor":"admin","item_id":"1","min_stock":5,"suggested_qty":10}`, "item_id must be an integer"},
+		{"item_id decimal", `{"role":"admin","actor":"admin","item_id":1.5,"min_stock":5,"suggested_qty":10}`, "item_id must be an integer"},
+		{"item_id bool", `{"role":"admin","actor":"admin","item_id":true,"min_stock":5,"suggested_qty":10}`, "item_id must be an integer"},
+		{"min_stock string", fmt.Sprintf(`{"role":"admin","actor":"admin","item_id":%d,"min_stock":"5","suggested_qty":10}`, item), "min_stock must be an integer"},
+		{"min_stock decimal", fmt.Sprintf(`{"role":"admin","actor":"admin","item_id":%d,"min_stock":5.7,"suggested_qty":10}`, item), "min_stock must be an integer"},
+		{"suggested_qty string", fmt.Sprintf(`{"role":"admin","actor":"admin","item_id":%d,"min_stock":5,"suggested_qty":"10"}`, item), "suggested_qty must be an integer"},
+		{"suggested_qty decimal", fmt.Sprintf(`{"role":"admin","actor":"admin","item_id":%d,"min_stock":5,"suggested_qty":10.5}`, item), "suggested_qty must be an integer"},
+	}
+	for _, c := range createCases {
+		t.Run(c.name, func(t *testing.T) {
+			rr := send(a, http.MethodPost, "/api/warning_rules", c.body)
+			if rr.Code != 400 {
+				t.Fatalf("%s: got %d want 400 body=%s", c.name, rr.Code, rr.Body.String())
+			}
+			if !hasError(rr.Body.Bytes(), c.err) {
+				t.Fatalf("%s: expected error %q in %s", c.name, c.err, rr.Body.String())
+			}
+		})
+	}
+
+	// A valid integer-valued float (5.0) is accepted on create.
+	rr := send(a, http.MethodPost, "/api/warning_rules", fmt.Sprintf(`{"role":"admin","actor":"admin","item_id":%d,"min_stock":5.0,"suggested_qty":10.0}`, item))
+	if rr.Code != 201 {
+		t.Fatalf("integer-valued float create should succeed: %d %s", rr.Code, rr.Body.String())
+	}
+	var parsed struct {
+		Data struct {
+			ID int64 `json:"id"`
+		} `json:"data"`
+	}
+	json.Unmarshal(rr.Body.Bytes(), &parsed)
+	id := parsed.Data.ID
+
+	updateCases := []struct {
+		name string
+		body string
+		err  string
+	}{
+		{"update min_stock string", `{"role":"admin","actor":"admin","min_stock":"5"}`, "min_stock must be an integer"},
+		{"update min_stock decimal", `{"role":"admin","actor":"admin","min_stock":5.7}`, "min_stock must be an integer"},
+		{"update suggested_qty string", `{"role":"admin","actor":"admin","suggested_qty":"10"}`, "suggested_qty must be an integer"},
+		{"update suggested_qty decimal", `{"role":"admin","actor":"admin","suggested_qty":10.5}`, "suggested_qty must be an integer"},
+	}
+	for _, c := range updateCases {
+		t.Run(c.name, func(t *testing.T) {
+			rr := send(a, http.MethodPatch, fmt.Sprintf("/api/warning_rules/%d", id), c.body)
+			if rr.Code != 400 {
+				t.Fatalf("%s: got %d want 400 body=%s", c.name, rr.Code, rr.Body.String())
+			}
+			if !hasError(rr.Body.Bytes(), c.err) {
+				t.Fatalf("%s: expected error %q in %s", c.name, c.err, rr.Body.String())
+			}
+		})
+	}
+
+	// Integer-valued floats are accepted on update too.
+	rr = send(a, http.MethodPatch, fmt.Sprintf("/api/warning_rules/%d", id), `{"role":"admin","actor":"admin","min_stock":8.0,"suggested_qty":12.0}`)
+	if rr.Code != 200 {
+		t.Fatalf("integer-valued float update should succeed: %d %s", rr.Code, rr.Body.String())
+	}
+}
+
+// TestWarningRulesCategoryFilter verifies the rule list can be filtered by the
+// item's category, matching the warning list's category filtering.
+func TestWarningRulesCategoryFilter(t *testing.T) {
+	a := newTestApp(t)
+	pen := createItem(t, a, "笔", 2, "办公文具")
+	cleaner := createItem(t, a, "清洁剂", 50, "清洁用品")
+
+	for _, it := range []int{pen, cleaner} {
+		rr := send(a, http.MethodPost, "/api/warning_rules", mkRule("admin", "admin", it, 5, 10))
+		if rr.Code != 201 {
+			t.Fatalf("create rule item %d: %d %s", it, rr.Code, rr.Body.String())
+		}
+	}
+
+	rulesFor := func(category string) int {
+		path := "/api/warning_rules?role=admin&size=100"
+		if category != "" {
+			path += "&category=" + urlQuery(category)
+		}
+		rr := send(a, http.MethodGet, path, "")
+		if rr.Code != 200 {
+			t.Fatalf("list rules: %d %s", rr.Code, rr.Body.String())
+		}
+		var res struct {
+			Data struct {
+				Total int `json:"total"`
+			} `json:"data"`
+		}
+		json.Unmarshal(rr.Body.Bytes(), &res)
+		return res.Data.Total
+	}
+
+	if n := rulesFor(""); n != 2 {
+		t.Errorf("no filter: want 2 rules got %d", n)
+	}
+	if n := rulesFor("办公文具"); n != 1 {
+		t.Errorf("办公文具 filter: want 1 rule got %d", n)
+	}
+	if n := rulesFor("清洁用品"); n != 1 {
+		t.Errorf("清洁用品 filter: want 1 rule got %d", n)
+	}
+	if n := rulesFor("不存在分类"); n != 0 {
+		t.Errorf("unknown category filter: want 0 rules got %d", n)
+	}
+}
+
+// TestWarningDisableEnableMessage verifies the PATCH response message matches
+// the business action (disabled/enabled) instead of always "updated".
+func TestWarningDisableEnableMessage(t *testing.T) {
+	a := newTestApp(t)
+	item := createItem(t, a, "笔", 2, "办公文具")
+	rr := send(a, http.MethodPost, "/api/warning_rules", mkRule("admin", "admin", item, 5, 10))
+	if rr.Code != 201 {
+		t.Fatalf("create: %d %s", rr.Code, rr.Body.String())
+	}
+	var parsed struct {
+		Data struct {
+			ID int64 `json:"id"`
+		} `json:"data"`
+	}
+	json.Unmarshal(rr.Body.Bytes(), &parsed)
+	id := parsed.Data.ID
+
+	// disable -> "disabled" + audit disable
+	rr = send(a, http.MethodPatch, fmt.Sprintf("/api/warning_rules/%d", id), `{"role":"admin","actor":"admin","enabled":false}`)
+	if rr.Code != 200 {
+		t.Fatalf("disable: %d %s", rr.Code, rr.Body.String())
+	}
+	if msg := messageOf(rr.Body.Bytes()); msg != "disabled" {
+		t.Errorf("disable message: want disabled got %q", msg)
+	}
+	if n := auditCount(a, "disable", "warning_rules"); n != 1 {
+		t.Errorf("audit disable: want 1 got %d", n)
+	}
+
+	// enable -> "enabled" + audit enable
+	rr = send(a, http.MethodPatch, fmt.Sprintf("/api/warning_rules/%d", id), `{"role":"admin","actor":"admin","enabled":true}`)
+	if rr.Code != 200 {
+		t.Fatalf("enable: %d %s", rr.Code, rr.Body.String())
+	}
+	if msg := messageOf(rr.Body.Bytes()); msg != "enabled" {
+		t.Errorf("enable message: want enabled got %q", msg)
+	}
+	if n := auditCount(a, "enable", "warning_rules"); n != 1 {
+		t.Errorf("audit enable: want 1 got %d", n)
+	}
+
+	// plain update -> "updated"
+	rr = send(a, http.MethodPatch, fmt.Sprintf("/api/warning_rules/%d", id), `{"role":"admin","actor":"admin","min_stock":8}`)
+	if rr.Code != 200 {
+		t.Fatalf("update: %d %s", rr.Code, rr.Body.String())
+	}
+	if msg := messageOf(rr.Body.Bytes()); msg != "updated" {
+		t.Errorf("update message: want updated got %q", msg)
+	}
+}
+
+func TestWarningDedicatedDisable(t *testing.T) {
+	a := newTestApp(t)
+	item := createItem(t, a, "订书钉", 2, "办公文具")
+	rr := send(a, http.MethodPost, "/api/warning_rules", mkRule("admin", "admin", item, 5, 10))
+	if rr.Code != 201 {
+		t.Fatalf("create: %d %s", rr.Code, rr.Body.String())
+	}
+	var parsed struct {
+		Data struct {
+			ID int64 `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("/api/warning_rules/%d/disable", parsed.Data.ID)
+	rr = send(a, http.MethodPost, path, `{"role":"admin","actor":"keeper"}`)
+	if rr.Code != 200 || messageOf(rr.Body.Bytes()) != "disabled" {
+		t.Fatalf("disable: %d %s", rr.Code, rr.Body.String())
+	}
+	if n := auditCount(a, "disable", "warning_rules"); n != 1 {
+		t.Fatalf("disable audit: want 1 got %d", n)
+	}
+	rr = send(a, http.MethodPost, path, `{"role":"admin","actor":"keeper"}`)
+	if rr.Code != http.StatusConflict || messageOf(rr.Body.Bytes()) != "already_disabled" {
+		t.Fatalf("repeat disable: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = send(a, http.MethodPost, "/api/warning_rules/9999/disable", `{"role":"admin"}`)
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("missing rule: got %d", rr.Code)
+	}
+	rr = send(a, http.MethodGet, path, "")
+	if rr.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("wrong method: got %d", rr.Code)
+	}
+}
+
+// TestStatsNoDuplicateCategoryField verifies stats exposes only
+// category_warning and not the redundant category_warning_distribution.
+func TestStatsNoDuplicateCategoryField(t *testing.T) {
+	a := newTestApp(t)
+	pen := createItem(t, a, "笔", 2, "办公文具")
+	rr := send(a, http.MethodPost, "/api/warning_rules", mkRule("admin", "admin", pen, 5, 10))
+	if rr.Code != 201 {
+		t.Fatalf("create rule: %d %s", rr.Code, rr.Body.String())
+	}
+
+	rr = send(a, http.MethodGet, "/api/stats", "")
+	if rr.Code != 200 {
+		t.Fatalf("stats: %d %s", rr.Code, rr.Body.String())
+	}
+	var raw struct {
+		Data map[string]any `json:"data"`
+	}
+	json.Unmarshal(rr.Body.Bytes(), &raw)
+	if _, ok := raw.Data["category_warning_distribution"]; ok {
+		t.Errorf("stats should not contain category_warning_distribution")
+	}
+	if _, ok := raw.Data["category_warning"]; !ok {
+		t.Errorf("stats should contain category_warning")
+	}
+}
