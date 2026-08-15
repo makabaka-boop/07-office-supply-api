@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -28,6 +29,24 @@ var seedKind = "categories"
 var seeds = []string{"办公文具", "清洁用品", "低值耗材"}
 
 type app struct{ db *sql.DB }
+
+type warningRule struct {
+	id           int
+	itemID       int
+	minStock     int
+	suggestedQty int
+	enabled      bool
+}
+
+type witem struct {
+	id        int
+	name      string
+	category  string
+	stock     int
+	minStock  int
+	suggested int
+	ruleID    int
+}
 type resp struct {
 	Code    int      `json:"code"`
 	Message string   `json:"message"`
@@ -62,6 +81,8 @@ func (a *app) migrate() error {
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS records(id INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT NOT NULL,name TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'active',payload TEXT NOT NULL DEFAULT '{}',deleted_at TEXT,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
 		`CREATE TABLE IF NOT EXISTS audit_logs(id INTEGER PRIMARY KEY AUTOINCREMENT,actor TEXT NOT NULL,action TEXT NOT NULL,kind TEXT,target_id INTEGER,note TEXT,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
+		`CREATE TABLE IF NOT EXISTS warning_rules(id INTEGER PRIMARY KEY AUTOINCREMENT,item_id INTEGER NOT NULL,min_stock INTEGER NOT NULL DEFAULT 0,suggested_qty INTEGER NOT NULL,enabled INTEGER NOT NULL DEFAULT 1,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_warning_rules_enabled ON warning_rules(item_id) WHERE enabled=1`,
 	}
 	for _, s := range stmts {
 		if _, err := a.db.Exec(s); err != nil {
@@ -83,6 +104,10 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.stats(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/actions/"):
 		a.doAction(w, r)
+	case strings.HasPrefix(r.URL.Path, "/api/warning_rules"):
+		a.warningRules(w, r)
+	case strings.HasPrefix(r.URL.Path, "/api/warnings"):
+		a.listWarnings(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/"):
 		a.records(w, r)
 	default:
@@ -151,12 +176,20 @@ func (a *app) list(w http.ResponseWriter, r *http.Request, kind string) {
 		return
 	}
 	defer rows.Close()
+	var rules map[int]warningRule
+	if kind == "items" {
+		rules = a.enabledRules()
+	}
 	out := []map[string]any{}
 	for rows.Next() {
 		var id int
 		var k, n, s, p, c, u string
 		_ = rows.Scan(&id, &k, &n, &s, &p, &c, &u)
-		out = append(out, map[string]any{"id": id, "kind": k, "name": n, "status": s, "payload": raw(p), "created_at": c, "updated_at": u})
+		row := map[string]any{"id": id, "kind": k, "name": n, "status": s, "payload": raw(p), "created_at": c, "updated_at": u}
+		if kind == "items" {
+			row["warning"] = a.inWarning(rules, id, p)
+		}
+		out = append(out, row)
 	}
 	write(w, 200, resp{Code: 0, Message: "ok", Data: map[string]any{"items": out, "page": page, "size": size}})
 }
@@ -258,18 +291,417 @@ func (a *app) doAction(w http.ResponseWriter, r *http.Request) {
 func (a *app) stats(w http.ResponseWriter, r *http.Request) {
 	rows, _ := a.db.Query(`SELECT kind,status,COUNT(*) FROM records WHERE deleted_at IS NULL GROUP BY kind,status ORDER BY kind`)
 	defer rows.Close()
-	out := []map[string]any{}
+	byKindStatus := []map[string]any{}
 	for rows.Next() {
 		var k, s string
 		var c int
 		_ = rows.Scan(&k, &s, &c)
-		out = append(out, map[string]any{"kind": k, "status": s, "count": c})
+		byKindStatus = append(byKindStatus, map[string]any{"kind": k, "status": s, "count": c})
 	}
-	write(w, 200, resp{Code: 0, Message: "ok", Data: out})
+	lowCount, totalSuggested, catDist := a.warningStats()
+	catWarning := []map[string]any{}
+	for _, k := range sortedKeys(catDist) {
+		catWarning = append(catWarning, map[string]any{"category": k, "count": catDist[k]})
+	}
+	write(w, 200, resp{Code: 0, Message: "ok", Data: map[string]any{
+		"by_kind_status":                byKindStatus,
+		"low_stock_count":               lowCount,
+		"category_warning":              catWarning,
+		"category_warning_distribution": catWarning,
+		"total_suggested_qty":           totalSuggested,
+	}})
 }
 
 func (a *app) audit(actor, action, kind string, id int64, note string) {
 	_, _ = a.db.Exec(`INSERT INTO audit_logs(actor,action,kind,target_id,note) VALUES(?,?,?,?,?)`, actor, action, kind, id, note)
+}
+
+func (a *app) warningRules(w http.ResponseWriter, r *http.Request) {
+	parts := split(r.URL.Path)
+	if len(parts) == 2 {
+		switch r.Method {
+		case http.MethodGet:
+			a.listWarningRules(w, r)
+		case http.MethodPost:
+			a.createWarningRule(w, r)
+		default:
+			write(w, 405, resp{Code: 405, Message: "method_not_allowed"})
+		}
+		return
+	}
+	if len(parts) == 3 {
+		id, err := strconv.Atoi(parts[2])
+		if err != nil {
+			bad(w, "id must be number")
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			a.detailWarningRule(w, r, id)
+		case http.MethodPatch:
+			a.updateWarningRule(w, r, id)
+		default:
+			write(w, 405, resp{Code: 405, Message: "method_not_allowed"})
+		}
+		return
+	}
+	write(w, 404, resp{Code: 404, Message: "not_found"})
+}
+
+func (a *app) listWarningRules(w http.ResponseWriter, r *http.Request) {
+	if !canView(r, nil) {
+		write(w, 403, resp{Code: 403, Message: "forbidden", Errors: []string{"admin or manager role required"}})
+		return
+	}
+	q := r.URL.Query()
+	page, size := clamp(q.Get("page"), 1, 100), clamp(q.Get("size"), 10, 100)
+	where, args := "1=1", []any{}
+	if v := q.Get("item_id"); v != "" {
+		if id, err := strconv.Atoi(v); err == nil {
+			where += " AND wr.item_id=?"
+			args = append(args, id)
+		}
+	}
+	if v := q.Get("enabled"); v == "true" {
+		where += " AND wr.enabled=1"
+	} else if v == "false" {
+		where += " AND wr.enabled=0"
+	}
+	var total int
+	_ = a.db.QueryRow(fmt.Sprintf(`SELECT COUNT(*) FROM warning_rules wr WHERE %s`, where), args...).Scan(&total)
+	args = append(args, size, (page-1)*size)
+	rows, err := a.db.Query(fmt.Sprintf(`SELECT wr.id,wr.item_id,wr.min_stock,wr.suggested_qty,wr.enabled,r.name,r.deleted_at,wr.created_at,wr.updated_at FROM warning_rules wr LEFT JOIN records r ON r.id=wr.item_id AND r.kind='items' WHERE %s ORDER BY wr.id DESC LIMIT ? OFFSET ?`, where), args...)
+	if err != nil {
+		write(w, 500, resp{Code: 500, Message: "db_error"})
+		return
+	}
+	defer rows.Close()
+	out := []map[string]any{}
+	for rows.Next() {
+		var id, itemID, minStock, suggestedQty, enabledInt int
+		var name, deletedAt sql.NullString
+		var c, u string
+		_ = rows.Scan(&id, &itemID, &minStock, &suggestedQty, &enabledInt, &name, &deletedAt, &c, &u)
+		out = append(out, map[string]any{
+			"id": id, "item_id": itemID, "item_name": name.String, "min_stock": minStock,
+			"suggested_qty": suggestedQty, "enabled": enabledInt == 1, "item_deleted": deletedAt.Valid,
+			"created_at": c, "updated_at": u,
+		})
+	}
+	write(w, 200, resp{Code: 0, Message: "ok", Data: map[string]any{"items": out, "page": page, "size": size, "total": total}})
+}
+
+func (a *app) createWarningRule(w http.ResponseWriter, r *http.Request) {
+	in, errs := readWarningBody(r)
+	if len(errs) > 0 {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: errs})
+		return
+	}
+	if roleOf(r, in) != "admin" {
+		write(w, 403, resp{Code: 403, Message: "forbidden", Errors: []string{"admin role required"}})
+		return
+	}
+	itemID := num(in["item_id"])
+	minStock := num(in["min_stock"])
+	suggestedQty := num(in["suggested_qty"])
+	enabled := true
+	if e, ok := in["enabled"].(bool); ok {
+		enabled = e
+	}
+	errs = []string{}
+	if itemID <= 0 {
+		errs = append(errs, "item_id is required")
+	}
+	if in["min_stock"] == nil {
+		errs = append(errs, "min_stock is required")
+	} else if minStock < 0 {
+		errs = append(errs, "min_stock must be >= 0")
+	}
+	if in["suggested_qty"] == nil {
+		errs = append(errs, "suggested_qty is required")
+	} else if suggestedQty <= 0 {
+		errs = append(errs, "suggested_qty must be > 0")
+	}
+	if len(errs) > 0 {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: errs})
+		return
+	}
+	var cnt int
+	_ = a.db.QueryRow(`SELECT COUNT(*) FROM records WHERE kind='items' AND id=? AND deleted_at IS NULL`, itemID).Scan(&cnt)
+	if cnt == 0 {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"item not found"}})
+		return
+	}
+	if enabled {
+		var existing int
+		_ = a.db.QueryRow(`SELECT COUNT(*) FROM warning_rules WHERE item_id=? AND enabled=1`, itemID).Scan(&existing)
+		if existing > 0 {
+			write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"item already has an enabled rule"}})
+			return
+		}
+	}
+	res, err := a.db.Exec(`INSERT INTO warning_rules(item_id,min_stock,suggested_qty,enabled) VALUES(?,?,?,?)`, itemID, minStock, suggestedQty, btoi(enabled))
+	if err != nil {
+		write(w, 500, resp{Code: 500, Message: "db_error"})
+		return
+	}
+	id, _ := res.LastInsertId()
+	actor := value(in["actor"], "system")
+	a.audit(actor, "create", "warning_rules", id, fmt.Sprintf("item_id=%d,min_stock=%d,suggested_qty=%d,enabled=%v", itemID, minStock, suggestedQty, enabled))
+	write(w, 201, resp{Code: 0, Message: "created", Data: map[string]any{"id": id}})
+}
+
+func (a *app) detailWarningRule(w http.ResponseWriter, r *http.Request, id int) {
+	if !canView(r, nil) {
+		write(w, 403, resp{Code: 403, Message: "forbidden", Errors: []string{"admin or manager role required"}})
+		return
+	}
+	var itemID, minStock, suggestedQty, enabledInt int
+	var name, deletedAt sql.NullString
+	var c, u string
+	err := a.db.QueryRow(`SELECT wr.id,wr.item_id,wr.min_stock,wr.suggested_qty,wr.enabled,r.name,r.deleted_at,wr.created_at,wr.updated_at FROM warning_rules wr LEFT JOIN records r ON r.id=wr.item_id AND r.kind='items' WHERE wr.id=?`, id).Scan(&id, &itemID, &minStock, &suggestedQty, &enabledInt, &name, &deletedAt, &c, &u)
+	if err != nil {
+		write(w, 404, resp{Code: 404, Message: "not_found"})
+		return
+	}
+	write(w, 200, resp{Code: 0, Message: "ok", Data: map[string]any{
+		"id": id, "item_id": itemID, "item_name": name.String, "min_stock": minStock,
+		"suggested_qty": suggestedQty, "enabled": enabledInt == 1, "item_deleted": deletedAt.Valid,
+		"created_at": c, "updated_at": u,
+	}})
+}
+
+func (a *app) updateWarningRule(w http.ResponseWriter, r *http.Request, id int) {
+	in, errs := readWarningBody(r)
+	if len(errs) > 0 {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: errs})
+		return
+	}
+	if roleOf(r, in) != "admin" {
+		write(w, 403, resp{Code: 403, Message: "forbidden", Errors: []string{"admin role required"}})
+		return
+	}
+	var itemID, minStock, suggestedQty, enabledInt int
+	if err := a.db.QueryRow(`SELECT item_id,min_stock,suggested_qty,enabled FROM warning_rules WHERE id=?`, id).Scan(&itemID, &minStock, &suggestedQty, &enabledInt); err != nil {
+		write(w, 404, resp{Code: 404, Message: "not_found"})
+		return
+	}
+	enabled := enabledInt == 1
+	errs = []string{}
+	if in["min_stock"] != nil {
+		minStock = num(in["min_stock"])
+		if minStock < 0 {
+			errs = append(errs, "min_stock must be >= 0")
+		}
+	}
+	if in["suggested_qty"] != nil {
+		suggestedQty = num(in["suggested_qty"])
+		if suggestedQty <= 0 {
+			errs = append(errs, "suggested_qty must be > 0")
+		}
+	}
+	disabling := false
+	if e, ok := in["enabled"].(bool); ok {
+		disabling = ok && enabled && !e
+		enabled = e
+	}
+	if len(errs) > 0 {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: errs})
+		return
+	}
+	if enabled {
+		var existing int
+		_ = a.db.QueryRow(`SELECT COUNT(*) FROM warning_rules WHERE item_id=? AND enabled=1 AND id<>?`, itemID, id).Scan(&existing)
+		if existing > 0 {
+			write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"item already has an enabled rule"}})
+			return
+		}
+	}
+	res, err := a.db.Exec(`UPDATE warning_rules SET min_stock=?,suggested_qty=?,enabled=?,updated_at=CURRENT_TIMESTAMP WHERE id=?`, minStock, suggestedQty, btoi(enabled), id)
+	if err != nil {
+		write(w, 500, resp{Code: 500, Message: "db_error"})
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		write(w, 404, resp{Code: 404, Message: "not_found"})
+		return
+	}
+	actor := value(in["actor"], "system")
+	action := "update"
+	if disabling {
+		action = "disable"
+	}
+	a.audit(actor, action, "warning_rules", int64(id), fmt.Sprintf("min_stock=%d,suggested_qty=%d,enabled=%v", minStock, suggestedQty, enabled))
+	write(w, 200, resp{Code: 0, Message: "updated"})
+}
+
+func (a *app) listWarnings(w http.ResponseWriter, r *http.Request) {
+	if !canView(r, nil) {
+		write(w, 403, resp{Code: 403, Message: "forbidden", Errors: []string{"admin or manager role required"}})
+		return
+	}
+	q := r.URL.Query()
+	page, size := clamp(q.Get("page"), 1, 100), clamp(q.Get("size"), 10, 100)
+	category := strings.TrimSpace(q.Get("category"))
+	sortField := "id ASC"
+	if q.Get("sort") == "name" {
+		sortField = "name ASC"
+	}
+	rows, err := a.db.Query(`SELECT r.id,r.name,r.payload,wr.id,wr.min_stock,wr.suggested_qty FROM records r JOIN warning_rules wr ON wr.item_id=r.id AND wr.enabled=1 WHERE r.kind='items' AND r.deleted_at IS NULL`)
+	if err != nil {
+		write(w, 500, resp{Code: 500, Message: "db_error"})
+		return
+	}
+	defer rows.Close()
+	all := []witem{}
+	for rows.Next() {
+		var itemID, ruleID, minStock, suggested int
+		var name, payload string
+		_ = rows.Scan(&itemID, &name, &payload, &ruleID, &minStock, &suggested)
+		stock := stockOf(payload)
+		if stock > minStock {
+			continue
+		}
+		cat := categoryOf(payload)
+		if category != "" && cat != category {
+			continue
+		}
+		all = append(all, witem{itemID, name, cat, stock, minStock, suggested, ruleID})
+	}
+	ordered := orderedWarnings(all, sortField)
+	total := len(ordered)
+	start := (page - 1) * size
+	end := start + size
+	if start > total {
+		start = total
+	}
+	if end > total {
+		end = total
+	}
+	pageItems := ordered[start:end]
+	out := []map[string]any{}
+	for _, it := range pageItems {
+		out = append(out, map[string]any{
+			"item_id": it.id, "name": it.name, "category": it.category, "stock": it.stock,
+			"min_stock": it.minStock, "suggested_qty": it.suggested, "rule_id": it.ruleID,
+		})
+	}
+	write(w, 200, resp{Code: 0, Message: "ok", Data: map[string]any{"items": out, "page": page, "size": size, "total": total}})
+}
+
+func (a *app) enabledRules() map[int]warningRule {
+	rows, err := a.db.Query(`SELECT id,item_id,min_stock,suggested_qty FROM warning_rules WHERE enabled=1`)
+	if err != nil {
+		return map[int]warningRule{}
+	}
+	defer rows.Close()
+	m := map[int]warningRule{}
+	for rows.Next() {
+		var r warningRule
+		if err := rows.Scan(&r.id, &r.itemID, &r.minStock, &r.suggestedQty); err != nil {
+			continue
+		}
+		m[r.itemID] = r
+	}
+	return m
+}
+
+func (a *app) inWarning(rules map[int]warningRule, itemID int, payload string) bool {
+	r, ok := rules[itemID]
+	if !ok {
+		return false
+	}
+	return stockOf(payload) <= r.minStock
+}
+
+func (a *app) warningStats() (lowCount, totalSuggested int, catDist map[string]int) {
+	catDist = map[string]int{}
+	rows, err := a.db.Query(`SELECT r.payload,wr.min_stock,wr.suggested_qty FROM records r JOIN warning_rules wr ON wr.item_id=r.id AND wr.enabled=1 WHERE r.kind='items' AND r.deleted_at IS NULL`)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var payload string
+		var minStock, suggested int
+		if rows.Scan(&payload, &minStock, &suggested) != nil {
+			continue
+		}
+		if stockOf(payload) > minStock {
+			continue
+		}
+		lowCount++
+		totalSuggested += suggested
+		catDist[categoryOf(payload)]++
+	}
+	return
+}
+
+func readWarningBody(r *http.Request) (map[string]any, []string) {
+	var in map[string]any
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		return nil, []string{"invalid json"}
+	}
+	return in, []string{}
+}
+
+func roleOf(r *http.Request, in map[string]any) string {
+	if in != nil {
+		if s, ok := in["role"].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	return strings.TrimSpace(r.URL.Query().Get("role"))
+}
+
+func canView(r *http.Request, in map[string]any) bool {
+	switch roleOf(r, in) {
+	case "admin", "manager":
+		return true
+	}
+	return false
+}
+
+func stockOf(payload string) int {
+	var m map[string]any
+	if json.Unmarshal([]byte(payload), &m) != nil {
+		return 0
+	}
+	return num(m["stock"])
+}
+
+func categoryOf(payload string) string {
+	var m map[string]any
+	if json.Unmarshal([]byte(payload), &m) != nil {
+		return ""
+	}
+	return value(m["category"], "")
+}
+
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func orderedWarnings(all []witem, sortField string) []witem {
+	out := append([]witem{}, all...)
+	if sortField == "name ASC" {
+		sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
+	} else {
+		sort.Slice(out, func(i, j int) bool { return out[i].id < out[j].id })
+	}
+	return out
+}
+
+func sortedKeys(m map[string]int) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func readBody(r *http.Request) (map[string]any, []string) {
