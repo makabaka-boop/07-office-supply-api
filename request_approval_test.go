@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 )
@@ -216,5 +218,149 @@ func TestRequestCreateValidation(t *testing.T) {
 	rr = reqSend(a, http.MethodPost, "/api/requests", fmt.Sprintf(`{"actor":"u5002","staff_id":%d,"item_id":%d,"quantity":1}`, active, item))
 	if rr.Code != 400 || !bytes.Contains(rr.Body.Bytes(), []byte("item not found or archived")) {
 		t.Fatalf("archived item validation: %d %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestCancelRejectsStaffIdAsActor(t *testing.T) {
+	a := reqTestApp(t)
+	staff := reqCreateStaff(t, a, "孙八", "active")
+	item := reqCreateItem(t, a, "胶棒", 6)
+	requestID := reqCreateRequest(t, a, "u6001", staff, item, 1)
+
+	// A numeric staff id must not impersonate the applicant account.
+	rr := reqSend(a, http.MethodPost, fmt.Sprintf("/api/requests/%d/cancel", requestID), fmt.Sprintf(`{"actor":"%s","cancel_note":"冒充"}`, strconv.Itoa(staff)))
+	if rr.Code != 403 {
+		t.Fatalf("cancel by staff id should be forbidden: %d %s", rr.Code, rr.Body.String())
+	}
+	// The real applicant account can still cancel.
+	rr = reqSend(a, http.MethodPost, fmt.Sprintf("/api/requests/%d/cancel", requestID), `{"actor":"u6001","cancel_note":"重复提交"}`)
+	if rr.Code != 200 {
+		t.Fatalf("cancel by applicant: %d %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestCancelRequiresNote(t *testing.T) {
+	a := reqTestApp(t)
+	staff := reqCreateStaff(t, a, "周九", "active")
+	item := reqCreateItem(t, a, "剪刀", 4)
+	requestID := reqCreateRequest(t, a, "u7001", staff, item, 1)
+
+	rr := reqSend(a, http.MethodPost, fmt.Sprintf("/api/requests/%d/cancel", requestID), `{"actor":"u7001"}`)
+	if rr.Code != 400 || !bytes.Contains(rr.Body.Bytes(), []byte("cancel_note is required")) {
+		t.Fatalf("cancel without note should fail: %d %s", rr.Code, rr.Body.String())
+	}
+	// State unchanged, the applicant may still cancel with a note.
+	rr = reqSend(a, http.MethodPost, fmt.Sprintf("/api/requests/%d/cancel", requestID), `{"actor":"u7001","cancel_note":"不需要了"}`)
+	if rr.Code != 200 {
+		t.Fatalf("cancel with note: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = reqSend(a, http.MethodGet, fmt.Sprintf("/api/requests/%d", requestID), "")
+	if !bytes.Contains(rr.Body.Bytes(), []byte("不需要了")) {
+		t.Fatalf("cancel note not stored: %s", rr.Body.String())
+	}
+}
+
+func requestTotal(t *testing.T, rr *httptest.ResponseRecorder) int {
+	t.Helper()
+	var res struct {
+		Data struct {
+			Total int `json:"total"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	return res.Data.Total
+}
+
+func TestRequestListFilterByStaffNameAndItem(t *testing.T) {
+	a := reqTestApp(t)
+	staff1 := reqCreateStaff(t, a, "赵六", "active")
+	staff2 := reqCreateStaff(t, a, "钱七", "active")
+	item1 := reqCreateItem(t, a, "回形针", 20)
+	item2 := reqCreateItem(t, a, "文件夹", 20)
+	reqCreateRequest(t, a, "u8001", staff1, item1, 1)
+	reqCreateRequest(t, a, "u8002", staff2, item2, 2)
+
+	// applicant filter by staff display name.
+	rr := reqSend(a, http.MethodGet, "/api/requests?applicant=赵六", "")
+	if rr.Code != 200 || requestTotal(t, rr) != 1 || !bytes.Contains(rr.Body.Bytes(), []byte("u8001")) || bytes.Contains(rr.Body.Bytes(), []byte("u8002")) {
+		t.Fatalf("filter by staff name failed: %d %s", rr.Code, rr.Body.String())
+	}
+
+	// item filters by item name substring only.
+	rr = reqSend(a, http.MethodGet, "/api/requests?item=文件夹", "")
+	if rr.Code != 200 || requestTotal(t, rr) != 1 || !bytes.Contains(rr.Body.Bytes(), []byte("u8002")) {
+		t.Fatalf("filter by item name failed: %d %s", rr.Code, rr.Body.String())
+	}
+	// item no longer matches by numeric id (convention unified with item_id).
+	rr = reqSend(a, http.MethodGet, fmt.Sprintf("/api/requests?item=%d", item1), "")
+	if rr.Code != 200 || requestTotal(t, rr) != 0 {
+		t.Fatalf("item should filter by name not id: %d %s", rr.Code, rr.Body.String())
+	}
+	// item_id filters by exact id.
+	rr = reqSend(a, http.MethodGet, fmt.Sprintf("/api/requests?item_id=%d", item1), "")
+	if rr.Code != 200 || requestTotal(t, rr) != 1 || !bytes.Contains(rr.Body.Bytes(), []byte("u8001")) {
+		t.Fatalf("filter by item_id failed: %d %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestConcurrentApproveDoesNotDoubleDecrement(t *testing.T) {
+	a := reqTestApp(t)
+	a.db.SetMaxOpenConns(8)
+	staff := reqCreateStaff(t, a, "郑十一", "active")
+	item := reqCreateItem(t, a, "订书机", 10)
+	requestID := reqCreateRequest(t, a, "u9001", staff, item, 3)
+
+	const n = 8
+	var wg sync.WaitGroup
+	codes := make([]int, n)
+	barrier := make(chan struct{})
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-barrier
+			rr := reqSend(a, http.MethodPost, fmt.Sprintf("/api/requests/%d/approve", requestID), `{"role":"warehouse_manager","actor":"keeper","approval_remark":"ok"}`)
+			codes[i] = rr.Code
+		}(i)
+	}
+	close(barrier)
+	wg.Wait()
+
+	ok := 0
+	for _, c := range codes {
+		if c == 200 {
+			ok++
+		}
+	}
+	if ok != 1 {
+		t.Fatalf("expected exactly one successful approve, got %d (codes=%v)", ok, codes)
+	}
+
+	rr := reqSend(a, http.MethodGet, fmt.Sprintf("/api/items/%d", item), "")
+	var itemRes struct {
+		Data struct {
+			Payload map[string]any `json:"payload"`
+		} `json:"data"`
+	}
+	json.Unmarshal(rr.Body.Bytes(), &itemRes)
+	if got := int(itemRes.Data.Payload["stock"].(float64)); got != 7 {
+		t.Fatalf("stock after concurrent approve: want 7 got %d", got)
+	}
+
+	rr = reqSend(a, http.MethodGet, fmt.Sprintf("/api/requests/%d", requestID), "")
+	var detail struct {
+		Data struct {
+			Status           string           `json:"status"`
+			InventoryChanges []map[string]any `json:"inventory_changes"`
+		} `json:"data"`
+	}
+	json.Unmarshal(rr.Body.Bytes(), &detail)
+	if detail.Data.Status != "approved" {
+		t.Fatalf("status: want approved got %s", detail.Data.Status)
+	}
+	if len(detail.Data.InventoryChanges) != 1 {
+		t.Fatalf("inventory changes: want 1 got %d", len(detail.Data.InventoryChanges))
 	}
 }

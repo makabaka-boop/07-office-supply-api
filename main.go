@@ -355,6 +355,7 @@ func (a *app) createRequest(w http.ResponseWriter, r *http.Request) {
 func (a *app) listRequests(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	page, size := clamp(q.Get("page"), 1, 100), clamp(q.Get("size"), 10, 100)
+	staffNames := a.staffNameMap()
 	rows, err := a.db.Query(`SELECT id,kind,name,status,payload,created_at,updated_at FROM records WHERE kind='requests' AND deleted_at IS NULL ORDER BY id DESC`)
 	if err != nil {
 		write(w, 500, resp{Code: 500, Message: "db_error"})
@@ -367,7 +368,7 @@ func (a *app) listRequests(w http.ResponseWriter, r *http.Request) {
 		var k, n, s, p, c, u string
 		_ = rows.Scan(&id, &k, &n, &s, &p, &c, &u)
 		payload := rawMap(p)
-		if !requestMatches(q.Get("applicant"), q.Get("item"), q.Get("item_id"), q.Get("status"), firstNonEmpty(q.Get("application_date"), q.Get("date")), s, payload) {
+		if !requestMatches(q.Get("applicant"), q.Get("item"), q.Get("item_id"), q.Get("status"), firstNonEmpty(q.Get("application_date"), q.Get("date")), s, payload, staffNames[num(payload["staff_id"])]) {
 			continue
 		}
 		filtered = append(filtered, map[string]any{"id": id, "kind": k, "name": n, "status": s, "payload": payload, "created_at": c, "updated_at": u})
@@ -445,16 +446,26 @@ func (a *app) approveRequest(w http.ResponseWriter, r *http.Request, id int) {
 		return
 	}
 	defer tx.Rollback()
+	// Claim the request by transitioning pending -> approved first and verify the row
+	// count. If zero rows match, a concurrent approve/reject/cancel already changed the
+	// status after our pre-check read; we roll back without touching inventory, so stock
+	// is never decremented and no stock log is written for a request that did not
+	// actually transition.
+	claim, err := tx.Exec(`UPDATE records SET status='approved',payload=?,updated_at=CURRENT_TIMESTAMP WHERE kind='requests' AND id=? AND status='pending' AND deleted_at IS NULL`, encode(req.payload), id)
+	if err != nil {
+		write(w, 500, resp{Code: 500, Message: "db_error"})
+		return
+	}
+	if n, _ := claim.RowsAffected(); n == 0 {
+		write(w, 409, resp{Code: 409, Message: "conflict", Errors: []string{"request is no longer pending"}})
+		return
+	}
 	if _, err = tx.Exec(`UPDATE records SET payload=?,updated_at=CURRENT_TIMESTAMP WHERE kind='items' AND id=? AND deleted_at IS NULL`, encode(itemPayload), itemID); err != nil {
 		write(w, 500, resp{Code: 500, Message: "db_error"})
 		return
 	}
 	logPayload := map[string]any{"request_id": id, "item_id": itemID, "quantity": qty, "change": -qty, "before_stock": before, "after_stock": after, "actor": actor, "type": "request_approved"}
 	if _, err = tx.Exec(`INSERT INTO records(kind,name,status,payload) VALUES('stock_logs',?,'done',?)`, fmt.Sprintf("request-%d-approved", id), encode(logPayload)); err != nil {
-		write(w, 500, resp{Code: 500, Message: "db_error"})
-		return
-	}
-	if _, err = tx.Exec(`UPDATE records SET status='approved',payload=?,updated_at=CURRENT_TIMESTAMP WHERE kind='requests' AND id=? AND status='pending' AND deleted_at IS NULL`, encode(req.payload), id); err != nil {
 		write(w, 500, resp{Code: 500, Message: "db_error"})
 		return
 	}
@@ -497,9 +508,13 @@ func (a *app) rejectRequest(w http.ResponseWriter, r *http.Request, id int) {
 	req.payload["approver"] = actor
 	req.payload["reject_reason"] = reason
 	req.payload["approval_remark"] = value(in["approval_remark"], value(in["remark"], ""))
-	_, err := a.db.Exec(`UPDATE records SET status='rejected',payload=?,updated_at=CURRENT_TIMESTAMP WHERE kind='requests' AND id=? AND status='pending' AND deleted_at IS NULL`, encode(req.payload), id)
+	res, err := a.db.Exec(`UPDATE records SET status='rejected',payload=?,updated_at=CURRENT_TIMESTAMP WHERE kind='requests' AND id=? AND status='pending' AND deleted_at IS NULL`, encode(req.payload), id)
 	if err != nil {
 		write(w, 500, resp{Code: 500, Message: "db_error"})
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		write(w, 409, resp{Code: 409, Message: "conflict", Errors: []string{"request is no longer pending"}})
 		return
 	}
 	a.audit(actor, "reject_request", "requests", int64(id), reason)
@@ -517,6 +532,11 @@ func (a *app) cancelRequest(w http.ResponseWriter, r *http.Request, id int) {
 		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"actor is required"}})
 		return
 	}
+	note := value(in["cancel_note"], value(in["note"], ""))
+	if note == "" {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"cancel_note is required"}})
+		return
+	}
 	req, ok := a.requestRecord(id)
 	if !ok {
 		write(w, 404, resp{Code: 404, Message: "not_found"})
@@ -526,19 +546,25 @@ func (a *app) cancelRequest(w http.ResponseWriter, r *http.Request, id int) {
 		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"request must be pending"}})
 		return
 	}
-	if actor != value(req.payload["applicant"], "") && actor != strconv.Itoa(num(req.payload["staff_id"])) {
+	// Only the applicant account recorded on the request may cancel it. Matching the
+	// numeric staff id here would let any caller cancel by sending the staff id as actor.
+	if actor != value(req.payload["applicant"], "") {
 		write(w, 403, resp{Code: 403, Message: "forbidden", Errors: []string{"only applicant can cancel pending request"}})
 		return
 	}
-	req.payload["cancel_note"] = value(in["cancel_note"], value(in["note"], ""))
+	req.payload["cancel_note"] = note
 	req.payload["cancel_time"] = time.Now().Format(time.RFC3339)
 	req.payload["cancel_actor"] = actor
-	_, err := a.db.Exec(`UPDATE records SET status='canceled',payload=?,updated_at=CURRENT_TIMESTAMP WHERE kind='requests' AND id=? AND status='pending' AND deleted_at IS NULL`, encode(req.payload), id)
+	res, err := a.db.Exec(`UPDATE records SET status='canceled',payload=?,updated_at=CURRENT_TIMESTAMP WHERE kind='requests' AND id=? AND status='pending' AND deleted_at IS NULL`, encode(req.payload), id)
 	if err != nil {
 		write(w, 500, resp{Code: 500, Message: "db_error"})
 		return
 	}
-	a.audit(actor, "cancel_request", "requests", int64(id), value(in["cancel_note"], value(in["note"], "")))
+	if n, _ := res.RowsAffected(); n == 0 {
+		write(w, 409, resp{Code: 409, Message: "conflict", Errors: []string{"request is no longer pending"}})
+		return
+	}
+	a.audit(actor, "cancel_request", "requests", int64(id), note)
 	write(w, 200, resp{Code: 0, Message: "canceled"})
 }
 
@@ -572,6 +598,23 @@ func (a *app) staffEnabled(id int) (string, bool) {
 		return "", false
 	}
 	return name, status == "active" || status == "enabled"
+}
+
+func (a *app) staffNameMap() map[int]string {
+	out := map[int]string{}
+	rows, err := a.db.Query(`SELECT id,name FROM records WHERE kind='staff' AND deleted_at IS NULL`)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int
+		var name string
+		if rows.Scan(&id, &name) == nil {
+			out[id] = name
+		}
+	}
+	return out
 }
 
 func (a *app) itemPayload(id int) (string, map[string]any, bool) {
@@ -647,17 +690,23 @@ func requestBody(in map[string]any) map[string]any {
 	return out
 }
 
-func requestMatches(applicant, item, itemID, status, date, rowStatus string, payload map[string]any) bool {
+func requestMatches(applicant, item, itemID, status, date, rowStatus string, payload map[string]any, staffName string) bool {
 	if status != "" && rowStatus != status {
 		return false
 	}
-	if applicant != "" && applicant != value(payload["applicant"], "") && applicant != strconv.Itoa(num(payload["staff_id"])) {
-		return false
+	if applicant != "" {
+		// The applicant filter accepts the applicant account, the staff id, or the
+		// staff's display name, so callers can search by whichever they have.
+		if applicant != value(payload["applicant"], "") && applicant != strconv.Itoa(num(payload["staff_id"])) && applicant != staffName {
+			return false
+		}
 	}
+	// item_id filters by exact item id; item filters by item name substring. The two
+	// parameters are kept distinct so the calling convention is consistent.
 	if itemID != "" && itemID != strconv.Itoa(num(payload["item_id"])) {
 		return false
 	}
-	if item != "" && item != strconv.Itoa(num(payload["item_id"])) && !strings.Contains(value(payload["item_name"], ""), item) {
+	if item != "" && !strings.Contains(value(payload["item_name"], ""), item) {
 		return false
 	}
 	if date != "" && date != value(payload["application_date"], "") {
