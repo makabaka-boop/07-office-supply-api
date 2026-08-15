@@ -97,6 +97,10 @@ func (a *app) records(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	kind := parts[1]
+	if kind == "requests" {
+		a.requests(w, r, parts)
+		return
+	}
 	if len(parts) == 2 {
 		if r.Method == http.MethodGet {
 			a.list(w, r, kind)
@@ -122,6 +126,47 @@ func (a *app) records(w http.ResponseWriter, r *http.Request) {
 			a.archive(w, r, kind, id)
 		default:
 			write(w, 405, resp{Code: 405, Message: "method_not_allowed"})
+		}
+		return
+	}
+	write(w, 404, resp{Code: 404, Message: "not_found"})
+}
+
+func (a *app) requests(w http.ResponseWriter, r *http.Request, parts []string) {
+	if len(parts) == 2 {
+		switch r.Method {
+		case http.MethodGet:
+			a.listRequests(w, r)
+		case http.MethodPost:
+			a.createRequest(w, r)
+		default:
+			write(w, 405, resp{Code: 405, Message: "method_not_allowed"})
+		}
+		return
+	}
+	id, err := strconv.Atoi(parts[2])
+	if len(parts) >= 3 && err != nil {
+		bad(w, "id must be number")
+		return
+	}
+	if len(parts) == 3 {
+		if r.Method == http.MethodGet {
+			a.requestDetail(w, id)
+			return
+		}
+		write(w, 405, resp{Code: 405, Message: "method_not_allowed"})
+		return
+	}
+	if len(parts) == 4 && r.Method == http.MethodPost {
+		switch parts[3] {
+		case "approve":
+			a.approveRequest(w, r, id)
+		case "reject":
+			a.rejectRequest(w, r, id)
+		case "cancel":
+			a.cancelRequest(w, r, id)
+		default:
+			write(w, 404, resp{Code: 404, Message: "not_found"})
 		}
 		return
 	}
@@ -255,6 +300,248 @@ func (a *app) doAction(w http.ResponseWriter, r *http.Request) {
 	write(w, 200, resp{Code: 0, Message: "done"})
 }
 
+func (a *app) createRequest(w http.ResponseWriter, r *http.Request) {
+	in, errs := readJSON(r)
+	if len(errs) > 0 {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: errs})
+		return
+	}
+	body := requestBody(in)
+	staffID, itemID, qty := num(body["staff_id"]), num(body["item_id"]), num(body["quantity"])
+	errs = []string{}
+	if staffID <= 0 {
+		errs = append(errs, "staff_id is required")
+	}
+	if itemID <= 0 {
+		errs = append(errs, "item_id is required")
+	}
+	if qty <= 0 {
+		errs = append(errs, "quantity must be positive")
+	}
+	staffName, ok := a.staffEnabled(staffID)
+	if staffID > 0 && !ok {
+		errs = append(errs, "staff must be enabled")
+	}
+	itemName, _, ok := a.itemPayload(itemID)
+	if itemID > 0 && !ok {
+		errs = append(errs, "item not found or archived")
+	}
+	if staffID > 0 && itemID > 0 && a.hasPendingRequest(staffID, itemID) {
+		errs = append(errs, "pending request already exists for staff and item")
+	}
+	if len(errs) > 0 {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: errs})
+		return
+	}
+	applicant := value(body["applicant"], value(in["actor"], staffName))
+	if applicant == "" {
+		applicant = staffName
+	}
+	now := time.Now()
+	payload := map[string]any{
+		"staff_id": staffID, "applicant": applicant, "item_id": itemID, "item_name": itemName,
+		"quantity": qty, "application_date": now.Format("2006-01-02"), "applied_at": now.Format(time.RFC3339),
+	}
+	res, err := a.db.Exec(`INSERT INTO records(kind,name,status,payload) VALUES('requests',?,'pending',?)`, fmt.Sprintf("%s-%s", staffName, itemName), encode(payload))
+	if err != nil {
+		write(w, 500, resp{Code: 500, Message: "db_error"})
+		return
+	}
+	id, _ := res.LastInsertId()
+	a.audit(value(in["actor"], applicant), "create", "requests", id, "")
+	write(w, 201, resp{Code: 0, Message: "created", Data: map[string]any{"id": id}})
+}
+
+func (a *app) listRequests(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	page, size := clamp(q.Get("page"), 1, 100), clamp(q.Get("size"), 10, 100)
+	rows, err := a.db.Query(`SELECT id,kind,name,status,payload,created_at,updated_at FROM records WHERE kind='requests' AND deleted_at IS NULL ORDER BY id DESC`)
+	if err != nil {
+		write(w, 500, resp{Code: 500, Message: "db_error"})
+		return
+	}
+	defer rows.Close()
+	filtered := []map[string]any{}
+	for rows.Next() {
+		var id int
+		var k, n, s, p, c, u string
+		_ = rows.Scan(&id, &k, &n, &s, &p, &c, &u)
+		payload := rawMap(p)
+		if !requestMatches(q.Get("applicant"), q.Get("item"), q.Get("item_id"), q.Get("status"), firstNonEmpty(q.Get("application_date"), q.Get("date")), s, payload) {
+			continue
+		}
+		filtered = append(filtered, map[string]any{"id": id, "kind": k, "name": n, "status": s, "payload": payload, "created_at": c, "updated_at": u})
+	}
+	total := len(filtered)
+	start, end := (page-1)*size, page*size
+	if start > total {
+		start = total
+	}
+	if end > total {
+		end = total
+	}
+	write(w, 200, resp{Code: 0, Message: "ok", Data: map[string]any{"items": filtered[start:end], "page": page, "size": size, "total": total}})
+}
+
+func (a *app) requestDetail(w http.ResponseWriter, id int) {
+	row := a.db.QueryRow(`SELECT id,kind,name,status,payload,created_at,updated_at FROM records WHERE kind='requests' AND id=? AND deleted_at IS NULL`, id)
+	var k, n, s, p, c, u string
+	if err := row.Scan(&id, &k, &n, &s, &p, &c, &u); err != nil {
+		write(w, 404, resp{Code: 404, Message: "not_found"})
+		return
+	}
+	payload := rawMap(p)
+	write(w, 200, resp{Code: 0, Message: "ok", Data: map[string]any{
+		"id": id, "kind": k, "name": n, "status": s, "payload": payload, "created_at": c, "updated_at": u,
+		"approval_info":     approvalInfo(payload),
+		"inventory_changes": a.requestStockLogs(id),
+	}})
+}
+
+func (a *app) approveRequest(w http.ResponseWriter, r *http.Request, id int) {
+	in, errs := readJSON(r)
+	if len(errs) > 0 {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: errs})
+		return
+	}
+	if !canApprove(r, in) {
+		write(w, 403, resp{Code: 403, Message: "forbidden", Errors: []string{"admin or warehouse manager role required"}})
+		return
+	}
+	actor := value(in["actor"], "")
+	if actor == "" {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"actor is required"}})
+		return
+	}
+	req, ok := a.requestRecord(id)
+	if !ok {
+		write(w, 404, resp{Code: 404, Message: "not_found"})
+		return
+	}
+	if req.status != "pending" {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"request must be pending"}})
+		return
+	}
+	itemID, qty := num(req.payload["item_id"]), num(req.payload["quantity"])
+	_, itemPayload, ok := a.itemPayload(itemID)
+	if !ok {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"item not found or archived"}})
+		return
+	}
+	before := num(itemPayload["stock"])
+	if before < qty {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"stock is insufficient"}})
+		return
+	}
+	after := before - qty
+	itemPayload["stock"] = after
+	now := time.Now().Format(time.RFC3339)
+	req.payload["approval_remark"] = value(in["approval_remark"], value(in["remark"], ""))
+	req.payload["approval_time"] = now
+	req.payload["approver"] = actor
+	tx, err := a.db.Begin()
+	if err != nil {
+		write(w, 500, resp{Code: 500, Message: "tx_error"})
+		return
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(`UPDATE records SET payload=?,updated_at=CURRENT_TIMESTAMP WHERE kind='items' AND id=? AND deleted_at IS NULL`, encode(itemPayload), itemID); err != nil {
+		write(w, 500, resp{Code: 500, Message: "db_error"})
+		return
+	}
+	logPayload := map[string]any{"request_id": id, "item_id": itemID, "quantity": qty, "change": -qty, "before_stock": before, "after_stock": after, "actor": actor, "type": "request_approved"}
+	if _, err = tx.Exec(`INSERT INTO records(kind,name,status,payload) VALUES('stock_logs',?,'done',?)`, fmt.Sprintf("request-%d-approved", id), encode(logPayload)); err != nil {
+		write(w, 500, resp{Code: 500, Message: "db_error"})
+		return
+	}
+	if _, err = tx.Exec(`UPDATE records SET status='approved',payload=?,updated_at=CURRENT_TIMESTAMP WHERE kind='requests' AND id=? AND status='pending' AND deleted_at IS NULL`, encode(req.payload), id); err != nil {
+		write(w, 500, resp{Code: 500, Message: "db_error"})
+		return
+	}
+	if _, err = tx.Exec(`INSERT INTO audit_logs(actor,action,kind,target_id,note) VALUES(?,?,?,?,?)`, actor, "approve_request", "requests", id, value(in["approval_remark"], value(in["remark"], ""))); err != nil {
+		write(w, 500, resp{Code: 500, Message: "db_error"})
+		return
+	}
+	if err = tx.Commit(); err != nil {
+		write(w, 500, resp{Code: 500, Message: "tx_commit_failed"})
+		return
+	}
+	write(w, 200, resp{Code: 0, Message: "approved"})
+}
+
+func (a *app) rejectRequest(w http.ResponseWriter, r *http.Request, id int) {
+	in, errs := readJSON(r)
+	if len(errs) > 0 {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: errs})
+		return
+	}
+	if !canApprove(r, in) {
+		write(w, 403, resp{Code: 403, Message: "forbidden", Errors: []string{"admin or warehouse manager role required"}})
+		return
+	}
+	actor, reason := value(in["actor"], ""), value(in["reject_reason"], "")
+	if actor == "" || reason == "" {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"actor and reject_reason are required"}})
+		return
+	}
+	req, ok := a.requestRecord(id)
+	if !ok {
+		write(w, 404, resp{Code: 404, Message: "not_found"})
+		return
+	}
+	if req.status != "pending" {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"request must be pending"}})
+		return
+	}
+	req.payload["approval_time"] = time.Now().Format(time.RFC3339)
+	req.payload["approver"] = actor
+	req.payload["reject_reason"] = reason
+	req.payload["approval_remark"] = value(in["approval_remark"], value(in["remark"], ""))
+	_, err := a.db.Exec(`UPDATE records SET status='rejected',payload=?,updated_at=CURRENT_TIMESTAMP WHERE kind='requests' AND id=? AND status='pending' AND deleted_at IS NULL`, encode(req.payload), id)
+	if err != nil {
+		write(w, 500, resp{Code: 500, Message: "db_error"})
+		return
+	}
+	a.audit(actor, "reject_request", "requests", int64(id), reason)
+	write(w, 200, resp{Code: 0, Message: "rejected"})
+}
+
+func (a *app) cancelRequest(w http.ResponseWriter, r *http.Request, id int) {
+	in, errs := readJSON(r)
+	if len(errs) > 0 {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: errs})
+		return
+	}
+	actor := value(in["actor"], "")
+	if actor == "" {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"actor is required"}})
+		return
+	}
+	req, ok := a.requestRecord(id)
+	if !ok {
+		write(w, 404, resp{Code: 404, Message: "not_found"})
+		return
+	}
+	if req.status != "pending" {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"request must be pending"}})
+		return
+	}
+	if actor != value(req.payload["applicant"], "") && actor != strconv.Itoa(num(req.payload["staff_id"])) {
+		write(w, 403, resp{Code: 403, Message: "forbidden", Errors: []string{"only applicant can cancel pending request"}})
+		return
+	}
+	req.payload["cancel_note"] = value(in["cancel_note"], value(in["note"], ""))
+	req.payload["cancel_time"] = time.Now().Format(time.RFC3339)
+	req.payload["cancel_actor"] = actor
+	_, err := a.db.Exec(`UPDATE records SET status='canceled',payload=?,updated_at=CURRENT_TIMESTAMP WHERE kind='requests' AND id=? AND status='pending' AND deleted_at IS NULL`, encode(req.payload), id)
+	if err != nil {
+		write(w, 500, resp{Code: 500, Message: "db_error"})
+		return
+	}
+	a.audit(actor, "cancel_request", "requests", int64(id), value(in["cancel_note"], value(in["note"], "")))
+	write(w, 200, resp{Code: 0, Message: "canceled"})
+}
+
 func (a *app) stats(w http.ResponseWriter, r *http.Request) {
 	rows, _ := a.db.Query(`SELECT kind,status,COUNT(*) FROM records WHERE deleted_at IS NULL GROUP BY kind,status ORDER BY kind`)
 	defer rows.Close()
@@ -270,6 +557,138 @@ func (a *app) stats(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) audit(actor, action, kind string, id int64, note string) {
 	_, _ = a.db.Exec(`INSERT INTO audit_logs(actor,action,kind,target_id,note) VALUES(?,?,?,?,?)`, actor, action, kind, id, note)
+}
+
+type requestState struct {
+	id      int
+	status  string
+	payload map[string]any
+}
+
+func (a *app) staffEnabled(id int) (string, bool) {
+	var name, status string
+	err := a.db.QueryRow(`SELECT name,status FROM records WHERE kind='staff' AND id=? AND deleted_at IS NULL`, id).Scan(&name, &status)
+	if err != nil {
+		return "", false
+	}
+	return name, status == "active" || status == "enabled"
+}
+
+func (a *app) itemPayload(id int) (string, map[string]any, bool) {
+	var name, payload string
+	err := a.db.QueryRow(`SELECT name,payload FROM records WHERE kind='items' AND id=? AND deleted_at IS NULL`, id).Scan(&name, &payload)
+	if err != nil {
+		return "", nil, false
+	}
+	return name, rawMap(payload), true
+}
+
+func (a *app) hasPendingRequest(staffID, itemID int) bool {
+	rows, err := a.db.Query(`SELECT payload FROM records WHERE kind='requests' AND status='pending' AND deleted_at IS NULL`)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var payload string
+		_ = rows.Scan(&payload)
+		p := rawMap(payload)
+		if num(p["staff_id"]) == staffID && num(p["item_id"]) == itemID {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *app) requestRecord(id int) (requestState, bool) {
+	var status, payload string
+	err := a.db.QueryRow(`SELECT status,payload FROM records WHERE kind='requests' AND id=? AND deleted_at IS NULL`, id).Scan(&status, &payload)
+	if err != nil {
+		return requestState{}, false
+	}
+	return requestState{id: id, status: status, payload: rawMap(payload)}, true
+}
+
+func (a *app) requestStockLogs(id int) []map[string]any {
+	rows, err := a.db.Query(`SELECT id,kind,name,status,payload,created_at,updated_at FROM records WHERE kind='stock_logs' AND deleted_at IS NULL ORDER BY id ASC`)
+	if err != nil {
+		return []map[string]any{}
+	}
+	defer rows.Close()
+	out := []map[string]any{}
+	for rows.Next() {
+		var logID int
+		var k, n, s, p, c, u string
+		_ = rows.Scan(&logID, &k, &n, &s, &p, &c, &u)
+		payload := rawMap(p)
+		if num(payload["request_id"]) != id {
+			continue
+		}
+		out = append(out, map[string]any{"id": logID, "kind": k, "name": n, "status": s, "payload": payload, "created_at": c, "updated_at": u})
+	}
+	return out
+}
+
+func requestBody(in map[string]any) map[string]any {
+	out := map[string]any{}
+	if p, ok := in["payload"].(map[string]any); ok {
+		for k, v := range p {
+			out[k] = v
+		}
+	}
+	for _, k := range []string{"staff_id", "applicant_id", "applicant", "item_id", "quantity"} {
+		if v, ok := in[k]; ok {
+			out[k] = v
+		}
+	}
+	if out["staff_id"] == nil && out["applicant_id"] != nil {
+		out["staff_id"] = out["applicant_id"]
+	}
+	return out
+}
+
+func requestMatches(applicant, item, itemID, status, date, rowStatus string, payload map[string]any) bool {
+	if status != "" && rowStatus != status {
+		return false
+	}
+	if applicant != "" && applicant != value(payload["applicant"], "") && applicant != strconv.Itoa(num(payload["staff_id"])) {
+		return false
+	}
+	if itemID != "" && itemID != strconv.Itoa(num(payload["item_id"])) {
+		return false
+	}
+	if item != "" && item != strconv.Itoa(num(payload["item_id"])) && !strings.Contains(value(payload["item_name"], ""), item) {
+		return false
+	}
+	if date != "" && date != value(payload["application_date"], "") {
+		return false
+	}
+	return true
+}
+
+func approvalInfo(payload map[string]any) map[string]any {
+	return map[string]any{
+		"approval_remark": value(payload["approval_remark"], ""),
+		"approval_time":   value(payload["approval_time"], ""),
+		"approver":        value(payload["approver"], ""),
+		"reject_reason":   value(payload["reject_reason"], ""),
+		"cancel_note":     value(payload["cancel_note"], ""),
+		"cancel_time":     value(payload["cancel_time"], ""),
+		"cancel_actor":    value(payload["cancel_actor"], ""),
+	}
+}
+
+func canApprove(r *http.Request, in map[string]any) bool {
+	role := value(in["role"], r.URL.Query().Get("role"))
+	return role == "admin" || role == "manager" || role == "warehouse_manager"
+}
+
+func readJSON(r *http.Request) (map[string]any, []string) {
+	var in map[string]any
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		return nil, []string{"invalid json"}
+	}
+	return in, nil
 }
 
 func readBody(r *http.Request) (map[string]any, []string) {
@@ -326,6 +745,13 @@ func raw(s string) any {
 	}
 	return v
 }
+func rawMap(s string) map[string]any {
+	var v map[string]any
+	if json.Unmarshal([]byte(s), &v) != nil || v == nil {
+		return map[string]any{}
+	}
+	return v
+}
 func encode(v any) string {
 	if v == nil {
 		return "{}"
@@ -335,4 +761,12 @@ func encode(v any) string {
 		return string(b)
 	}
 	return "{}"
+}
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }
