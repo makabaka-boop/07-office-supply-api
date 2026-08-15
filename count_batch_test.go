@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync"
 	"testing"
 )
 
@@ -164,5 +165,166 @@ func TestVoidCountBatchRequiresReasonAndAudits(t *testing.T) {
 	_ = a.db.QueryRow(`SELECT COUNT(*) FROM audit_logs WHERE action='void_count_batch' AND kind='count_batches'`).Scan(&n)
 	if n != 1 {
 		t.Fatalf("void audit count: want 1 got %d", n)
+	}
+}
+
+func TestCountRoleRestriction(t *testing.T) {
+	a := countTestApp(t)
+	for _, role := range []string{"admin", "manager", "staff"} {
+		rr := countSend(a, http.MethodPost, "/api/count_batches", fmt.Sprintf(`{"role":%q,"actor":"x","owner":"keeper","count_date":"2026-08-15"}`, role))
+		if rr.Code != 403 || !bytes.Contains(rr.Body.Bytes(), []byte("warehouse manager role required")) {
+			t.Fatalf("role %s should be forbidden: %d %s", role, rr.Code, rr.Body.String())
+		}
+	}
+	rr := countSend(a, http.MethodPost, "/api/count_batches", `{"role":"warehouse_manager","actor":"keeper","owner":"keeper","count_date":"2026-08-15"}`)
+	if rr.Code != 201 {
+		t.Fatalf("warehouse_manager should create batch: %d %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestCountDetailStrictTypeValidation(t *testing.T) {
+	a := countTestApp(t)
+	item := countCreateItem(t, a, "A4纸", 10)
+	batch := countCreateBatch(t, a, "keeper", "2026-08-15")
+	base := fmt.Sprintf("/api/count_batches/%d/details", batch)
+	cases := []struct {
+		body string
+		msg  string
+	}{
+		{fmt.Sprintf(`{"role":"warehouse_manager","actor":"keeper","item_id":%d,"actual_stock":7.5}`, item), "actual_stock must be a non-negative integer"},
+		{fmt.Sprintf(`{"role":"warehouse_manager","actor":"keeper","item_id":%d,"actual_stock":"7"}`, item), "actual_stock must be a non-negative integer"},
+		{`{"role":"warehouse_manager","actor":"keeper","item_id":"5","actual_stock":7}`, "item_id must be a positive integer"},
+		{`{"role":"warehouse_manager","actor":"keeper","item_id":5.5,"actual_stock":7}`, "item_id must be a positive integer"},
+	}
+	for _, c := range cases {
+		rr := countSend(a, http.MethodPost, base, c.body)
+		if rr.Code != 400 || !bytes.Contains(rr.Body.Bytes(), []byte(c.msg)) {
+			t.Fatalf("expected 400 %q: %d %s", c.msg, rr.Code, rr.Body.String())
+		}
+	}
+}
+
+func TestConfirmRecomputesBookStock(t *testing.T) {
+	a := countTestApp(t)
+	item := countCreateItem(t, a, "笔", 10)
+	batch := countCreateBatch(t, a, "keeper", "2026-08-15")
+	rr := countSend(a, http.MethodPost, fmt.Sprintf("/api/count_batches/%d/details", batch), fmt.Sprintf(`{"role":"warehouse_manager","actor":"keeper","item_id":%d,"actual_stock":7}`, item))
+	if rr.Code != 201 || !bytes.Contains(rr.Body.Bytes(), []byte(`"difference":-3`)) {
+		t.Fatalf("add detail: %d %s", rr.Code, rr.Body.String())
+	}
+	// stock changes between detail entry and confirmation
+	rr = countSend(a, http.MethodPatch, fmt.Sprintf("/api/items/%d", item), `{"name":"笔","actor":"admin","payload":{"stock":12}}`)
+	if rr.Code != 200 {
+		t.Fatalf("adjust item: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = countSend(a, http.MethodPost, fmt.Sprintf("/api/count_batches/%d/confirm", batch), `{"role":"warehouse_manager","actor":"keeper"}`)
+	if rr.Code != 200 {
+		t.Fatalf("confirm: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = countSend(a, http.MethodGet, fmt.Sprintf("/api/items/%d", item), "")
+	if !bytes.Contains(rr.Body.Bytes(), []byte(`"stock":7`)) {
+		t.Fatalf("item stock should be actual 7: %s", rr.Body.String())
+	}
+	// stock log difference must reflect confirm-time book stock (12), not the
+	// stale book stock (10) captured at detail entry.
+	rr = countSend(a, http.MethodGet, "/api/stock_logs?size=100", "")
+	if !bytes.Contains(rr.Body.Bytes(), []byte(`"book_stock":12`)) || !bytes.Contains(rr.Body.Bytes(), []byte(`"difference":-5`)) {
+		t.Fatalf("stock log should reflect recomputed book stock: %s", rr.Body.String())
+	}
+}
+
+func TestConfirmCountBatchConcurrentDoesNotDoubleApply(t *testing.T) {
+	a := countTestApp(t)
+	item := countCreateItem(t, a, "笔", 10)
+	batch := countCreateBatch(t, a, "keeper", "2026-08-15")
+	countSend(a, http.MethodPost, fmt.Sprintf("/api/count_batches/%d/details", batch), fmt.Sprintf(`{"role":"warehouse_manager","actor":"keeper","item_id":%d,"actual_stock":7}`, item))
+
+	const n = 8
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	codes := make([]int, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			rr := countSend(a, http.MethodPost, fmt.Sprintf("/api/count_batches/%d/confirm", batch), `{"role":"warehouse_manager","actor":"keeper"}`)
+			codes[i] = rr.Code
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	success := 0
+	for _, c := range codes {
+		if c == 200 {
+			success++
+		}
+	}
+	if success != 1 {
+		t.Fatalf("expected exactly 1 successful confirm, got %d: %v", success, codes)
+	}
+	rr := countSend(a, http.MethodGet, fmt.Sprintf("/api/items/%d", item), "")
+	if !bytes.Contains(rr.Body.Bytes(), []byte(`"stock":7`)) {
+		t.Fatalf("item stock should be 7: %s", rr.Body.String())
+	}
+	var logs int
+	_ = a.db.QueryRow(`SELECT COUNT(*) FROM records WHERE kind='stock_logs'`).Scan(&logs)
+	if logs != 1 {
+		t.Fatalf("expected 1 stock log, got %d", logs)
+	}
+	var audits int
+	_ = a.db.QueryRow(`SELECT COUNT(*) FROM audit_logs WHERE action='confirm_count_batch'`).Scan(&audits)
+	if audits != 1 {
+		t.Fatalf("expected 1 confirm audit log, got %d", audits)
+	}
+}
+
+func TestUpdateAndDeleteCountDetail(t *testing.T) {
+	a := countTestApp(t)
+	item1 := countCreateItem(t, a, "笔", 10)
+	item2 := countCreateItem(t, a, "本", 5)
+	batch := countCreateBatch(t, a, "keeper", "2026-08-15")
+	rr := countSend(a, http.MethodPost, fmt.Sprintf("/api/count_batches/%d/details", batch), fmt.Sprintf(`{"role":"warehouse_manager","actor":"keeper","item_id":%d,"actual_stock":7}`, item1))
+	did := countID(t, rr)
+	countSend(a, http.MethodPost, fmt.Sprintf("/api/count_batches/%d/details", batch), fmt.Sprintf(`{"role":"warehouse_manager","actor":"keeper","item_id":%d,"actual_stock":5}`, item2))
+
+	// modify first detail: actual 7 -> 12, difference recomputed to +2
+	rr = countSend(a, http.MethodPatch, fmt.Sprintf("/api/count_batches/%d/details/%d", batch, did), `{"role":"warehouse_manager","actor":"keeper","actual_stock":12,"handling_note":"多 2"}`)
+	if rr.Code != 200 || !bytes.Contains(rr.Body.Bytes(), []byte(`"difference":2`)) || !bytes.Contains(rr.Body.Bytes(), []byte(`"actual_stock":12`)) {
+		t.Fatalf("update detail: %d %s", rr.Code, rr.Body.String())
+	}
+
+	// delete first detail
+	rr = countSend(a, http.MethodDelete, fmt.Sprintf("/api/count_batches/%d/details/%d?role=warehouse_manager&actor=keeper", batch, did), "")
+	if rr.Code != 200 {
+		t.Fatalf("delete detail: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = countSend(a, http.MethodGet, fmt.Sprintf("/api/count_batches/%d", batch), "")
+	if bytes.Contains(rr.Body.Bytes(), []byte(fmt.Sprintf(`"item_id":%d`, item1))) {
+		t.Fatalf("detail should be deleted: %s", rr.Body.String())
+	}
+
+	// re-adding a detail must not reuse the deleted id
+	rr = countSend(a, http.MethodPost, fmt.Sprintf("/api/count_batches/%d/details", batch), fmt.Sprintf(`{"role":"warehouse_manager","actor":"keeper","item_id":%d,"actual_stock":3}`, item1))
+	newID := countID(t, rr)
+	if newID == did {
+		t.Fatalf("new detail id should not reuse deleted id: new=%d deleted=%d", newID, did)
+	}
+
+	// Duplicate items are rejected so a batch cannot contain conflicting details.
+	rr = countSend(a, http.MethodPost, fmt.Sprintf("/api/count_batches/%d/details", batch), fmt.Sprintf(`{"role":"warehouse_manager","actor":"keeper","item_id":%d,"actual_stock":4}`, item1))
+	if rr.Code != http.StatusConflict || !bytes.Contains(rr.Body.Bytes(), []byte("detail_already_exists")) {
+		t.Fatalf("duplicate item detail: %d %s", rr.Code, rr.Body.String())
+	}
+
+	// Deleting the highest id must not allow that id to be reused.
+	rr = countSend(a, http.MethodDelete, fmt.Sprintf("/api/count_batches/%d/details/%d?role=warehouse_manager&actor=keeper", batch, newID), "")
+	if rr.Code != 200 {
+		t.Fatalf("delete highest detail: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = countSend(a, http.MethodPost, fmt.Sprintf("/api/count_batches/%d/details", batch), fmt.Sprintf(`{"role":"warehouse_manager","actor":"keeper","item_id":%d,"actual_stock":3}`, item1))
+	if newest := countID(t, rr); newest <= newID {
+		t.Fatalf("detail ids must increase after deleting highest id: old=%d new=%d", newID, newest)
 	}
 }
