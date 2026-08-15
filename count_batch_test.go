@@ -78,6 +78,30 @@ func TestCountBatchCreateListDetailAndFilters(t *testing.T) {
 	}
 }
 
+func TestCountBatchRoleBoundaryAndStrictDetailValidation(t *testing.T) {
+	a := countTestApp(t)
+	item := countCreateItem(t, a, "直尺", 10)
+
+	rr := countSend(a, http.MethodPost, "/api/count_batches", `{"role":"admin","actor":"admin","owner":"admin","count_date":"2026-08-15"}`)
+	if rr.Code != 403 {
+		t.Fatalf("admin should not create count batch: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = countSend(a, http.MethodPost, "/api/count_batches", `{"role":"仓库管理员","actor":"keeper","owner":"keeper","count_date":"2026-08-15"}`)
+	if rr.Code != 201 {
+		t.Fatalf("warehouse admin create batch: %d %s", rr.Code, rr.Body.String())
+	}
+	batch := countID(t, rr)
+
+	rr = countSend(a, http.MethodPost, fmt.Sprintf("/api/count_batches/%d/details", batch), `{"role":"warehouse_manager","actor":"keeper","item_id":"1","actual_stock":1.5}`)
+	if rr.Code != 400 || !bytes.Contains(rr.Body.Bytes(), []byte("item_id must be integer")) || !bytes.Contains(rr.Body.Bytes(), []byte("actual_stock must be integer")) {
+		t.Fatalf("strict validation failed: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = countSend(a, http.MethodPost, fmt.Sprintf("/api/count_batches/%d/details", batch), fmt.Sprintf(`{"role":"admin","actor":"admin","item_id":%d,"actual_stock":9}`, item))
+	if rr.Code != 403 {
+		t.Fatalf("admin should not add detail: %d %s", rr.Code, rr.Body.String())
+	}
+}
+
 func TestCountDetailValidationAndSystemDifference(t *testing.T) {
 	a := countTestApp(t)
 	item := countCreateItem(t, a, "A4纸", 10)
@@ -97,6 +121,33 @@ func TestCountDetailValidationAndSystemDifference(t *testing.T) {
 	}
 	if !bytes.Contains(rr.Body.Bytes(), []byte(`"book_stock":10`)) || !bytes.Contains(rr.Body.Bytes(), []byte(`"difference":-3`)) {
 		t.Fatalf("difference should be system calculated: %s", rr.Body.String())
+	}
+}
+
+func TestDraftCountDetailCanBeUpdatedAndDeleted(t *testing.T) {
+	a := countTestApp(t)
+	item := countCreateItem(t, a, "档案袋", 10)
+	batch := countCreateBatch(t, a, "keeper", "2026-08-15")
+
+	rr := countSend(a, http.MethodPost, fmt.Sprintf("/api/count_batches/%d/details", batch), fmt.Sprintf(`{"role":"warehouse_manager","actor":"keeper","item_id":%d,"actual_stock":7}`, item))
+	if rr.Code != 201 {
+		t.Fatalf("add detail: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = countSend(a, http.MethodPatch, fmt.Sprintf("/api/count_batches/%d/details/1", batch), `{"role":"warehouse_manager","actor":"keeper","actual_stock":9,"handling_note":"修正录入"}`)
+	if rr.Code != 200 || !bytes.Contains(rr.Body.Bytes(), []byte(`"actual_stock":9`)) || !bytes.Contains(rr.Body.Bytes(), []byte(`"difference":-1`)) {
+		t.Fatalf("update detail: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = countSend(a, http.MethodPost, fmt.Sprintf("/api/count_batches/%d/details", batch), fmt.Sprintf(`{"role":"warehouse_manager","actor":"keeper","item_id":%d,"actual_stock":8}`, item))
+	if rr.Code != 400 || !bytes.Contains(rr.Body.Bytes(), []byte("already has count detail")) {
+		t.Fatalf("duplicate detail should fail: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = countSend(a, http.MethodDelete, fmt.Sprintf("/api/count_batches/%d/details/1?role=warehouse_manager", batch), "")
+	if rr.Code != 200 {
+		t.Fatalf("delete detail: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = countSend(a, http.MethodGet, fmt.Sprintf("/api/count_batches/%d", batch), "")
+	if !bytes.Contains(rr.Body.Bytes(), []byte(`"details":[]`)) {
+		t.Fatalf("detail should be deleted: %s", rr.Body.String())
 	}
 }
 
@@ -123,6 +174,30 @@ func TestConfirmCountBatchUpdatesStockLogsAndStats(t *testing.T) {
 	rr = countSend(a, http.MethodGet, "/api/stats", "")
 	if !bytes.Contains(rr.Body.Bytes(), []byte(`"latest_count_difference_qty":3`)) || !bytes.Contains(rr.Body.Bytes(), []byte(`"latest_count_difference_item_count":1`)) {
 		t.Fatalf("stats missing latest count diff: %s", rr.Body.String())
+	}
+}
+
+func TestConfirmCountBatchRecomputesCurrentBookStock(t *testing.T) {
+	a := countTestApp(t)
+	item := countCreateItem(t, a, "墨盒", 10)
+	batch := countCreateBatch(t, a, "keeper", "2026-08-15")
+	countSend(a, http.MethodPost, fmt.Sprintf("/api/count_batches/%d/details", batch), fmt.Sprintf(`{"role":"warehouse_manager","actor":"keeper","item_id":%d,"actual_stock":7,"handling_note":"确认时重算"}`, item))
+
+	rr := countSend(a, http.MethodPatch, fmt.Sprintf("/api/items/%d", item), `{"name":"墨盒","status":"active","actor":"admin","payload":{"stock":8,"category":"办公文具"}}`)
+	if rr.Code != 200 {
+		t.Fatalf("change item stock before confirm: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = countSend(a, http.MethodPost, fmt.Sprintf("/api/count_batches/%d/confirm", batch), `{"role":"warehouse_manager","actor":"keeper"}`)
+	if rr.Code != 200 {
+		t.Fatalf("confirm: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = countSend(a, http.MethodGet, "/api/stock_logs?size=100", "")
+	if !bytes.Contains(rr.Body.Bytes(), []byte(`"book_stock":8`)) || !bytes.Contains(rr.Body.Bytes(), []byte(`"difference":-1`)) {
+		t.Fatalf("stock log should use current book stock: %s", rr.Body.String())
+	}
+	rr = countSend(a, http.MethodGet, fmt.Sprintf("/api/count_batches/%d", batch), "")
+	if !bytes.Contains(rr.Body.Bytes(), []byte(`"book_stock":8`)) || !bytes.Contains(rr.Body.Bytes(), []byte(`"difference":-1`)) {
+		t.Fatalf("confirmed detail should be recomputed: %s", rr.Body.String())
 	}
 }
 
